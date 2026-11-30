@@ -22,7 +22,7 @@
 | 键 | 版本 | 文件 | SHA-256 | 字节数 |
 | --- | --- | --- | --- | --- |
 | `srs6` | 6.0.184 | `srs-opensight-v6.0-20260222.zip` | `366cc70e…` | 34,397,478 |
-| `srs7` | 7.0.218 | `srs-77c14a5eab4849832ecc1833ddfdd70479f3d74c.zip` | `60570ffd…` | 36,779,987 |
+| `srs7` | 7.0.218 | `srs-f0261c58026ea1013161739222d4dbe97f3de5e9.zip` | `2ea87e44…` | 36,858,155 |
 
 每个来源还有一个独立的 `release` 对象，记录 OpenSight 源码修订、打包修订、
 UTC 发布日期和发行版（见下一节）。两个 major 的这些输入互不牵连。
@@ -41,13 +41,13 @@ SRS 自身生成 `-g -O0`，因此 RPM 构建不额外注入 `-O2`。源包中�
 
 运行 RPM 的 Release 遵循 LVR bootc README 的
 [OpenSight RPM publishing convention](https://github.com/OpenSight/lvr/blob/master/deploy/bootc/README.md#opensight-rpm-publishing-convention)：
-`<OpenSight 源码修订>.<打包修订>.<UTC 发布日期 YYYYMMDD>.<发行版>`。本次发布为
-`1.1.20261125.el10`。OSS 前缀为 `software/srs-rpm/`，前缀后直接使用 RPM 实际
-文件名，不再有 SHA-256 目录：
+`<OpenSight 源码修订>.<打包修订>.<UTC 发布日期 YYYYMMDD>.<发行版>`。本次 SRS7
+发布为 `2.1.20261130.el10`，SRS6 保持 `1.1.20261125.el10`。OSS 前缀为
+`software/srs-rpm/`，前缀后直接使用 RPM 实际文件名，不再有 SHA-256 目录：
 
 ```text
 software/srs-rpm/opensight-srs6-6.0.184-1.1.20261125.el10.x86_64_v2.rpm
-software/srs-rpm/opensight-srs7-7.0.218-1.1.20261125.el10.x86_64_v2.rpm
+software/srs-rpm/opensight-srs7-7.0.218-2.1.20261130.el10.x86_64_v2.rpm
 ```
 
 `sources.lock.json` 中每个来源的 `release` 对象独立保存 `source_revision`、
@@ -63,7 +63,7 @@ software/srs-rpm/opensight-srs7-7.0.218-1.1.20261125.el10.x86_64_v2.rpm
 `build-rpms.sh` 产出以下文件（`--out-dir`，默认 `dist/`）：
 
 - `opensight-srs6-6.0.184-1.1.20261125.el10.x86_64_v2.rpm`
-- `opensight-srs7-7.0.218-1.1.20261125.el10.x86_64_v2.rpm`
+- `opensight-srs7-7.0.218-2.1.20261130.el10.x86_64_v2.rpm`
 - 对应的 `.src.rpm`
 - `SHA256SUMS`
 - `build-info.json`：逐包 Release 输入和产物（NEVRA、SHA-256、大小、文件清单、动态依赖）、输入摘要、构建镜像
@@ -145,7 +145,7 @@ MIT AND BSD-2-Clause AND OpenSSL AND MPL-2.0 AND BSD-3-Clause AND LGPL-2.1-or-la
 4. 在 `--network=none` 的 AlmaLinux 10.2 `x86_64_v2` 容器中运行 `rpmbuild -ba --target x86_64_v2`，并在容器内再次校验 os-release 和 glibc 架构；
 5. 在 `build-info.json` 中记录逐包 Release 输入、声明镜像、实际镜像标签、builder 镜像 ID/摘要、os-release 和 glibc 架构，并生成 `SHA256SUMS`。
 
-构建默认从每个来源的 `release` 输入生成 Release，并在宿主机和容器内各校验一次；spec 的默认 Release 也必须与清单一致，否则发布构建失败。`--release <Release>` 只用于本地或生命周期测试（例如 `--release 1.2.20261125.el10`）；此时 `build-info.json` 记录 `release_override: true`，`release_inputs` 仍如实记录实际使用的逐包输入。
+构建默认从每个来源的 `release` 输入生成 Release，并在宿主机和容器内各校验一次；spec 的默认 Release 也必须与清单一致，否则发布构建失败。`--release <Release>` 只用于本地或生命周期测试（例如 `--release 2.2.20261130.el10`）；此时 `build-info.json` 记录 `release_override: true`，`release_inputs` 仍如实记录实际使用的逐包输入。
 
 `--base-image` 和 `--no-build-image` 只改变实际构建根，不会改变记录：`build-info.json` 会如实记录实际标签和不可变镜像 ID，并在 `build.runtime.base_image_matches_lock` 标出是否与锁定镜像一致。发布构建必须为 `true`；生命周期测试也会校验这一点。
 
@@ -160,7 +160,7 @@ MIT AND BSD-2-Clause AND OpenSSL AND MPL-2.0 AND BSD-3-Clause AND LGPL-2.1-or-la
 ```bash
 ./build-rpms.sh --source-dir /path/to/pinned/sources --out-dir dist
 ./build-rpms.sh --source-dir /path/to/pinned/sources --out-dir dist-r2 \
-    --release 1.2.20261125.el10
+    --release 2.2.20261130.el10
 ```
 
 然后从干净容器逐个执行场景：

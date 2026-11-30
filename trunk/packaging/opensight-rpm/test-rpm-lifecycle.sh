@@ -7,7 +7,7 @@
 #
 # --rpm-dir         The locked release binary RPMs (from build-rpms.sh).
 # --upgrade-rpm-dir Newer-release binary RPMs (build-rpms.sh --release
-#                   1.2.20261125.el10).
+#                   2.2.20261130.el10).
 #
 # Each scenario starts from a clean container, so install order, upgrade and
 # erase are independent of earlier scenarios.  SRS_PREVIOUS_RELEASE is the
