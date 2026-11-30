@@ -2574,13 +2574,18 @@ static srs_error_t hls_startup_one_aac_frame(SrsHlsController *controller, SrsFo
     return err;
 }
 
-// Write one AVC keyframe media packet through the controller at the given timestamp.
-static srs_error_t hls_startup_write_video_frame(SrsHlsController *controller, SrsFormat *format, int timestamp_ms)
+// Write one keyframe media packet of the given codec through the controller.
+static srs_error_t hls_startup_write_video_codec(SrsHlsController *controller, SrsFormat *format, int timestamp_ms,
+                                                 SrsVideoCodecId codec)
 {
     srs_error_t err = srs_success;
 
+    // Tests call this for several frames of the same format. Free the previous parsed video and codec
+    // before replacing them, or the format destructor frees only the last and leaks the earlier ones.
+    srs_freep(format->video_);
+    srs_freep(format->vcodec_);
     format->vcodec_ = new SrsVideoCodecConfig();
-    format->vcodec_->id_ = SrsVideoCodecIdAVC;
+    format->vcodec_->id_ = codec;
     format->video_ = new SrsParsedVideoPacket();
     if ((err = format->video_->initialize(format->vcodec_)) != srs_success) {
         return srs_error_wrap(err, "init video");
@@ -2590,7 +2595,8 @@ static srs_error_t hls_startup_write_video_frame(SrsHlsController *controller, S
     format->video_->has_aud_ = true;
 
     char *video_payload = new char[4];
-    video_payload[0] = 0x65;
+    // 0x65 is an AVC IDR; 0x26 is an HEVC IDR_W_RADL.
+    video_payload[0] = codec == SrsVideoCodecIdHEVC ? 0x26 : 0x65;
     video_payload[1] = 0x88;
     video_payload[2] = 0x84;
     video_payload[3] = 0x00;
@@ -2773,19 +2779,24 @@ VOID TEST(HlsMuxerStartupTest, RepublishForgetsThePreviousVideoCodec)
     SrsHlsMuxer muxer;
     hls_startup_start(&muxer, &req, stream);
 
-    // The previous publication used H.264, then it ended before any media established a segment.
+    // The previous publication used both codecs, then it ended before any media established a segment.
     muxer.set_latest_vcodec(SrsVideoCodecIdAVC);
+    muxer.set_latest_acodec(SrsAudioCodecIdAAC);
     HELPER_ASSERT_SUCCESS(muxer.segment_close());
     muxer.on_unpublish();
 
     HELPER_ASSERT_SUCCESS(muxer.on_publish(&req));
     EXPECT_EQ(SrsVideoCodecIdForbidden, muxer.latest_vcodec());
-    // The audio codec of any message still cached by the controller is kept, so it can be flushed.
-    EXPECT_EQ(SrsAudioCodecIdAAC, muxer.latest_acodec());
+    // Neither codec may leak into the next publication: a video-only first segment must not declare the
+    // previous audio track.
+    EXPECT_EQ(SrsAudioCodecIdForbidden, muxer.latest_acodec());
 
     HELPER_ASSERT_SUCCESS(muxer.segment_open());
     EXPECT_EQ(SrsVideoCodecIdDisabled, muxer.latest_vcodec());
-    EXPECT_EQ(SrsAudioCodecIdAAC, muxer.latest_acodec());
+    EXPECT_EQ(SrsAudioCodecIdDisabled, muxer.latest_acodec());
+
+    // The controller applies the codec of the first audio frame of the publication before it writes it.
+    muxer.set_latest_acodec(SrsAudioCodecIdAAC);
     HELPER_ASSERT_SUCCESS(hls_startup_flush_audio(&muxer, 0, 720 * 90));
     HELPER_ASSERT_SUCCESS(hls_startup_flush_audio(&muxer, 720 * 90, 1440 * 90));
     HELPER_ASSERT_SUCCESS(muxer.segment_close());
@@ -3316,7 +3327,7 @@ VOID TEST(HlsMuxerStartupTest, FirstVideoBeforeThePendingAudioEndKeepsTheMeasure
     int video_ts = (int)pending_start_ms + 24;
     ASSERT_GT(pending_end_ms, video_ts);
 
-    HELPER_ASSERT_SUCCESS(hls_startup_write_video_frame(controller.get(), format.get(), video_ts));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), video_ts, SrsVideoCodecIdAVC));
     EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
     HELPER_ASSERT_SUCCESS(controller->on_unpublish());
 
@@ -3384,8 +3395,8 @@ VOID TEST(HlsMuxerStartupTest, FirstVideoAfterTheFragmentGapKeepsTheVideoPCR)
     // The first video arrives a full 2s fragment after the pending AAC ends.
     ASSERT_GT(4000 - pending_end_ms, 2000);
 
-    HELPER_ASSERT_SUCCESS(hls_startup_write_video_frame(controller.get(), format.get(), 4000));
-    HELPER_ASSERT_SUCCESS(hls_startup_write_video_frame(controller.get(), format.get(), 4100));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 4000, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 4100, SrsVideoCodecIdAVC));
     HELPER_ASSERT_SUCCESS(controller->on_unpublish());
 
     // The startup AAC becomes its own measured entry; the video starts a track-change entry that
@@ -3591,7 +3602,7 @@ static int64_t hls_startup_first_pes_dts(const std::string &data, int pes_pid)
         if (afc == 0x03) {
             payload_off += 1 + p[4];
         }
-        if (payload_off + 14 > (int)plen) {
+        if (payload_off + 9 > (int)plen) {
             continue;
         }
         const unsigned char *pes = p + payload_off;
@@ -3599,16 +3610,23 @@ static int64_t hls_startup_first_pes_dts(const std::string &data, int pes_pid)
             continue;
         }
         // The first packet of a PES carries the header; PTS_DTS_flags is in the second option byte.
-        int flags = pes[7];
-        const unsigned char *t = pes + 9;
-        if ((flags & 0x80) != 0) {
-            // PTS only.
+        // Compare the two flag bits exactly: 0b10 is PTS only, 0b11 is PTS and DTS. Testing 0x80 alone
+        // would also match 0b11 and return the PTS as the media clock.
+        int flags = pes[7] & 0xC0;
+        if (flags == 0x80) {
+            if (payload_off + 14 > (int)plen) {
+                continue;
+            }
+            const unsigned char *t = pes + 9;
             return ((int64_t)(t[0] & 0x0E) << 29) | ((int64_t)t[1] << 22) | ((t[2] & 0xFE) << 14) |
                    ((int64_t)t[3] << 7) | (t[4] >> 1);
         }
-        if ((flags & 0xC0) == 0xC0) {
+        if (flags == 0xC0) {
             // PTS then DTS; the DTS is the marker for the media clock.
-            t += 5;
+            if (payload_off + 19 > (int)plen) {
+                continue;
+            }
+            const unsigned char *t = pes + 14;
             return ((int64_t)(t[0] & 0x0E) << 29) | ((int64_t)t[1] << 22) | ((t[2] & 0xFE) << 14) |
                    ((int64_t)t[3] << 7) | (t[4] >> 1);
         }
@@ -3658,45 +3676,6 @@ static srs_error_t hls_startup_write_aac_run(SrsHlsController *controller, SrsFo
     }
 
     return err;
-}
-
-// Write one keyframe media packet of the given codec through the controller.
-static srs_error_t hls_startup_write_video_codec(SrsHlsController *controller, SrsFormat *format, int timestamp_ms,
-                                                 SrsVideoCodecId codec)
-{
-    srs_error_t err = srs_success;
-
-    // Tests call this for several frames of the same format. Free the previous parsed video and codec
-    // before replacing them, or the format destructor frees only the last and leaks the earlier ones.
-    srs_freep(format->video_);
-    srs_freep(format->vcodec_);
-    format->vcodec_ = new SrsVideoCodecConfig();
-    format->vcodec_->id_ = codec;
-    format->video_ = new SrsParsedVideoPacket();
-    if ((err = format->video_->initialize(format->vcodec_)) != srs_success) {
-        return srs_error_wrap(err, "init video");
-    }
-    format->video_->frame_type_ = SrsVideoAvcFrameTypeKeyFrame;
-    format->video_->avc_packet_type_ = SrsVideoAvcFrameTraitNALU;
-    format->video_->has_aud_ = true;
-
-    char *video_payload = new char[4];
-    // 0x65 is an AVC IDR; 0x26 is an HEVC IDR_W_RADL.
-    video_payload[0] = codec == SrsVideoCodecIdHEVC ? 0x26 : 0x65;
-    video_payload[1] = 0x88;
-    video_payload[2] = 0x84;
-    video_payload[3] = 0x00;
-
-    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
-    video_packet->timestamp_ = timestamp_ms;
-    video_packet->message_type_ = SrsFrameTypeVideo;
-    video_packet->wrap(video_payload, 4);
-
-    format->video_->nb_samples_ = 1;
-    format->video_->samples_[0].bytes_ = video_payload;
-    format->video_->samples_[0].size_ = 4;
-
-    return controller->write_video(video_packet.get(), format);
 }
 
 // Start a controller and its muxer for a test stream with the shared mock HLS config.
@@ -4211,4 +4190,442 @@ VOID TEST(HlsStartupBoundTest, RepublishAndDisposeReleaseTheBuffer)
     EXPECT_TRUE(controller->startup_audio_.empty());
 
     hls_startup_cleanup(stream);
+}
+
+// Prepare a 44.1kHz MP3 format, replacing any previous audio format the test owned.
+static srs_error_t hls_startup_prepare_mp3(SrsFormat *format)
+{
+    srs_freep(format->audio_);
+    srs_freep(format->acodec_);
+    format->acodec_ = new SrsAudioCodecConfig();
+    format->acodec_->id_ = SrsAudioCodecIdMP3;
+    format->acodec_->sound_rate_ = SrsAudioSampleRate44100;
+    format->audio_ = new SrsParsedAudioPacket();
+    return format->audio_->initialize(format->acodec_);
+}
+
+// Write one AAC frame with no sample payload, as the controller caches before the sequence header
+// provides samples. The aggregate it creates has no payload.
+static srs_error_t hls_startup_write_empty_aac(SrsHlsController *controller, SrsFormat *format, int timestamp_ms)
+{
+    SrsUniquePtr<SrsMediaPacket> packet(new SrsMediaPacket());
+    packet->timestamp_ = timestamp_ms;
+    packet->message_type_ = SrsFrameTypeAudio;
+    format->audio_->nb_samples_ = 0;
+    return controller->write_audio(packet.get(), format);
+}
+
+// Build a nonempty cached audio message for the drain ownership tests.
+static SrsTsMessage *hls_startup_make_message(int64_t dts, int size)
+{
+    SrsTsMessage *msg = new SrsTsMessage();
+    msg->dts_ = msg->pts_ = msg->start_pts_ = dts;
+    msg->sid_ = SrsTsPESStreamIdAudioCommon;
+    std::string payload(size, (char)(0x55 + (dts % 3)));
+    msg->payload_->append(payload.data(), (int)payload.size());
+    return msg;
+}
+
+// An empty cached AAC message is a successful no-op for the muxer. The startup drain must free it and
+// keep writing the valid AAC queued behind it, instead of stopping and losing that media.
+VOID TEST(HlsStartupDrainTest, EmptyAggregateDoesNotStopTheDrain)
+{
+    srs_error_t err;
+    const std::string stream = "hls-drain-empty";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+
+    // 33 sample-less frames form one empty aggregate over 0.736s and are retained.
+    for (int i = 0; i < 33; i++) {
+        HELPER_ASSERT_SUCCESS(hls_startup_write_empty_aac(controller.get(), format.get(), i * 23));
+    }
+    ASSERT_EQ(1, (int)controller->startup_audio_.size());
+    ASSERT_TRUE(controller->startup_audio_[0]->payload_ == NULL || controller->startup_audio_[0]->payload_->length() == 0);
+
+    // Valid AAC from 0.759s crosses the 2s span and releases the buffer, draining the empty group first.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 55, 23, 759, 10));
+    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_EQ(1, (int)pmts.size());
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamAudioAAC, pmts[0][0]);
+    // The valid aggregate behind the empty one is written, not lost with the drain.
+    EXPECT_EQ(2, hls_startup_count_pes(data, 0x101));
+    EXPECT_GE((int)srsu2msi(seg->duration()), 700);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A nonempty group that the muxer does not write is a real failure: the drain must report it, keep the
+// media in its original order, and restore the pending tail instead of claiming completion.
+VOID TEST(HlsStartupDrainTest, NonemptyUnwrittenGroupFailsAndKeepsOrder)
+{
+    SrsHlsController controller;
+
+    MockHlsMuxerForReapSegment *mock_muxer = new MockHlsMuxerForReapSegment();
+    srs_freep(controller.muxer_);
+    controller.muxer_ = mock_muxer;
+
+    SrsTsMessage *first = hls_startup_make_message(0, 17);
+    SrsTsMessage *second = hls_startup_make_message(720 * 90, 19);
+    controller.startup_audio_.push_back(first);
+    controller.startup_audio_.push_back(second);
+    controller.startup_audio_bytes_ = 36;
+    controller.tsmc_->audio_ = hls_startup_make_message(1440 * 90, 11);
+    SrsTsMessage *pending = controller.tsmc_->audio_;
+
+    // The mock reports success but does not free the message, as the muxer does for an empty payload
+    // or a closed segment. The drain must not treat that as written.
+    srs_error_t err = controller.flush_startup_audio(false);
+    EXPECT_TRUE(err != srs_success);
+    srs_freep(err);
+
+    ASSERT_EQ(2, (int)controller.startup_audio_.size());
+    EXPECT_EQ(first, controller.startup_audio_[0]);
+    EXPECT_EQ(second, controller.startup_audio_[1]);
+    EXPECT_EQ(pending, controller.tsmc_->audio_);
+
+    // The pending handoff has the same rule: a nonempty aggregate the muxer does not write is a
+    // failure, so the caller cannot switch codecs and append the next one to the old message.
+    srs_freep(controller.startup_audio_[0]);
+    srs_freep(controller.startup_audio_[1]);
+    controller.startup_audio_.clear();
+    SrsTsMessage *pending_tail = hls_startup_make_message(1440 * 90, 11);
+    srs_freep(controller.tsmc_->audio_);
+    controller.tsmc_->audio_ = pending_tail;
+    err = controller.flush_pending_startup_audio();
+    EXPECT_TRUE(err != srs_success);
+    srs_freep(err);
+    EXPECT_EQ(pending_tail, controller.tsmc_->audio_);
+
+    controller.reset_startup_audio();
+    EXPECT_TRUE(controller.startup_audio_.empty());
+    EXPECT_TRUE(controller.tsmc_->audio_ == NULL);
+}
+
+// The audio codec of a publication must not leak into the next one: a video-only republish must
+// declare only its video track, with no stale AAC stream in the PMT.
+VOID TEST(HlsStartupBoundTest, VideoOnlyRepublishDoesNotDeclareThePreviousAac)
+{
+    srs_error_t err;
+    const std::string stream = "hls-republish-video-only";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 746, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 846, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+
+    // Republish the same path with video only.
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 0, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 100, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    ASSERT_EQ(2, muxer->segments_->size());
+    SrsHlsSegment *video_only = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(1));
+    ASSERT_TRUE(video_only != NULL);
+
+    std::string data = hls_startup_read_file(video_only->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_EQ(1, (int)pmts.size());
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamVideoH264, pmts[0][0]);
+    EXPECT_EQ(0, hls_startup_count_pes(data, 0x101));
+    EXPECT_GE(hls_startup_count_pes(data, 0x100), 1);
+    EXPECT_TRUE(hls_startup_has_pcr(data, 0x100));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A failed unpublish keeps the partial aggregate for cleanup instead of losing it. The next publish
+// releases it as media of the old publication before writing anything of the new one.
+VOID TEST(HlsStartupBoundTest, FailedUnpublishKeepsThePartialTailForTheNextPublish)
+{
+    srs_error_t err;
+    const std::string stream = "hls-unpublish-failure";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // One frame is still a pending aggregate when the publisher stops.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 1, 23, 0, 10));
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    SrsTsMessage *tail = controller->tsmc_->audio_;
+
+    // The unpublish flush fails; the tail must stay owned and unchanged.
+    MockHlsMuxerForReapSegment *mock_muxer = new MockHlsMuxerForReapSegment();
+    mock_muxer->set_flush_audio_error(srs_error_new(ERROR_HLS_WRITE_FAILED, "flush failed"));
+    srs_freep(controller->muxer_);
+    controller->muxer_ = mock_muxer;
+
+    err = controller->on_unpublish();
+    EXPECT_TRUE(err != srs_success);
+    srs_freep(err);
+    EXPECT_EQ(tail, controller->tsmc_->audio_);
+
+    // A new publication must not inherit the old tail or its retained audio.
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req));
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_EQ(0, (int)controller->startup_audio_bytes_);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A publisher that sends one 720ms AAC aggregate and leaves must still publish it on unpublish: the
+// measured media end reaches the ordinary 100ms minimum even though the aggregate start is the segment
+// start and the recorded duration stays zero.
+VOID TEST(HlsStartupBoundTest, SingleAggregateAudioOnlyPublishIsPreserved)
+{
+    srs_error_t err;
+    const std::string stream = "hls-audio-one-aggregate";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // Exactly one complete aggregate (33 frames), no second aggregate to advance the duration.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    EXPECT_GE((int)srsu2msi(seg->duration()), 700);
+    EXPECT_LE((int)srsu2msi(seg->duration()), 800);
+
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_EQ(1, (int)pmts.size());
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamAudioAAC, pmts[0][0]);
+    EXPECT_EQ(1, hls_startup_count_pes(data, 0x101));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A smaller fragment and audio-overflow ratio than the live default: when the bound hands the retained
+// groups back, each group observes the ordinary duration and rollover rule instead of all of them being
+// written into one segment.
+class MockAppConfigHlsSmallFragment : public MockAppConfig
+{
+public:
+    virtual srs_utime_t get_hls_fragment(std::string vhost) { return 500 * SRS_UTIME_MILLISECONDS; }
+    virtual double get_hls_aof_ratio(std::string vhost) { return 1.0; }
+};
+
+VOID TEST(HlsStartupBoundTest, SmallFragmentDrainCutsTheRetainedGroups)
+{
+    srs_error_t err;
+    const std::string stream = "hls-drain-small-fragment";
+    hls_startup_cleanup(stream);
+
+    MockAppConfigHlsSmallFragment mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // 100 frames through 2.277s cross the 2s startup bound while two 720ms groups are retained.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 0, 10));
+    EXPECT_FALSE(controller->startup_audio_active_);
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    // The first retained group is cut into its own segment before the second one is written.
+    ASSERT_GE((int)muxer->segments_->size(), 3);
+    for (int i = 0; i < muxer->segments_->size(); i++) {
+        SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(i));
+        ASSERT_TRUE(seg != NULL);
+        EXPECT_GE((int)srsu2msi(seg->duration()), 100);
+
+        std::string data = hls_startup_read_file(seg->fullpath());
+        EXPECT_GE(hls_startup_count_pes(data, 0x101), 1);
+        std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+        ASSERT_GE((int)pmts.size(), 1);
+        ASSERT_EQ(1, (int)pmts[0].size());
+        EXPECT_EQ(SrsTsStreamAudioAAC, pmts[0][0]);
+    }
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// Startup retention is AAC-only. Switching to MP3 releases the retained and pending AAC under its
+// original codec before the new codec is applied, so the queued AAC keeps its PMT.
+VOID TEST(HlsStartupCodecTest, AacToMp3ReleasesTheRetainedAacFirst)
+{
+    srs_error_t err;
+    const std::string stream = "hls-codec-aac-mp3";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // One retained aggregate of AAC, with no pending tail.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 0, 10));
+    EXPECT_TRUE(controller->startup_audio_active_);
+    ASSERT_EQ(1, (int)controller->startup_audio_.size());
+
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_mp3(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 40, 23, 800, 10));
+
+    // The retained AAC was written before the codec changed.
+    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    EXPECT_EQ(SrsAudioCodecIdMP3, muxer->latest_acodec());
+
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_GE((int)pmts.size(), 1);
+    ASSERT_EQ(1, (int)pmts[0].size());
+    // The entry begins with the AAC it retained, not with the MP3 that replaced the codec. MP3 uses
+    // its own audio PID 0x102, so both tracks of the handoff are visible in the entry.
+    EXPECT_EQ(SrsTsStreamAudioAAC, pmts[0][0]);
+    EXPECT_GE(hls_startup_count_pes(data, 0x101), 1);
+    EXPECT_GE(hls_startup_count_pes(data, 0x102), 1);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// An MP3 prefix never enters startup retention and keeps the ordinary audio-only path.
+VOID TEST(HlsStartupCodecTest, Mp3PrefixKeepsTheOrdinaryAudioOnlyPath)
+{
+    srs_error_t err;
+    const std::string stream = "hls-codec-mp3";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_mp3(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 66, 23, 0, 10));
+    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_EQ(0, (int)controller->startup_audio_bytes_);
+
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_EQ(1, (int)pmts.size());
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamAudioMp3, pmts[0][0]);
+    EXPECT_EQ(2, hls_startup_count_pes(data, 0x102));
+    EXPECT_GE((int)srsu2msi(seg->duration()), 700);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// Encode a 33-bit PES timestamp with the given 4-bit prefix in five bytes.
+static void hls_startup_put_pes_timestamp(unsigned char *t, int64_t ts, unsigned char prefix)
+{
+    t[0] = (unsigned char)((prefix << 4) | ((ts >> 29) & 0x0E) | 0x01);
+    t[1] = (unsigned char)((ts >> 22) & 0xFF);
+    t[2] = (unsigned char)(((ts >> 14) & 0xFE) | 0x01);
+    t[3] = (unsigned char)((ts >> 7) & 0xFF);
+    t[4] = (unsigned char)(((ts << 1) & 0xFE) | 0x01);
+}
+
+// The PES oracle must decode the DTS when PTS_DTS_flags is 0b11. Testing 0x80 alone also matches 0xC0
+// and returns the PTS, so use a nonzero composition-time offset; also skip a packet whose payload ends
+// before the DTS, instead of reading past it.
+VOID TEST(HlsStartupOracleTest, PesDtsIsDecodedWhenPtsDiffers)
+{
+    unsigned char pkt[SRS_TS_PACKET_SIZE];
+    memset(pkt, 0xFF, sizeof(pkt));
+    pkt[0] = 0x47;
+    pkt[1] = 0x41; // PUSI, PID 0x100.
+    pkt[2] = 0x00;
+    pkt[3] = 0x10; // Payload only.
+    unsigned char *pes = pkt + 4;
+    pes[0] = 0x00;
+    pes[1] = 0x00;
+    pes[2] = 0x01;
+    pes[3] = 0xE0;
+    pes[4] = 0x00;
+    pes[5] = 0x00;
+    pes[6] = 0x80; // Marker bits.
+    pes[7] = 0xC0; // PTS and DTS.
+    pes[8] = 0x0A;
+    hls_startup_put_pes_timestamp(pes + 9, 1000 * 90, 0x02);
+    hls_startup_put_pes_timestamp(pes + 14, 500 * 90, 0x01);
+    std::string data((char *)pkt, sizeof(pkt));
+    EXPECT_EQ(500 * 90, (int)hls_startup_first_pes_dts(data, 0x100));
+
+    // The same PES flags with an adaptation field that leaves only its PTS: there is no complete DTS,
+    // so the oracle must not return one from adjacent bytes.
+    pkt[3] = 0x30; // Adaptation field and payload.
+    pkt[4] = 170;
+    pkt[5] = 0x00;
+    pes = pkt + 4 + 1 + 170;
+    memcpy(pes, pkt + 4, 8);
+    pes[6] = 0x80;
+    pes[7] = 0xC0;
+    pes[8] = 0x0A;
+    std::string short_data((char *)pkt, sizeof(pkt));
+    EXPECT_EQ(-1, (int)hls_startup_first_pes_dts(short_data, 0x100));
 }

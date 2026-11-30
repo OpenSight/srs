@@ -765,8 +765,14 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // bound, so a video that arrives after a gap releases the audio to the ordinary flow first.
     virtual bool is_startup_audio_over_bound_at(int64_t video_dts);
     // Write the retained startup audio through the ordinary audio flow, in media order. The muxer
-    // takes ownership of a message it writes; one it could not write is kept for cleanup.
-    virtual srs_error_t flush_startup_audio();
+    // takes ownership of a message it writes; one it could not write is kept for cleanup. Empty
+    // messages are freed without interrupting the drain. With rollover set, the ordinary audio-only
+    // duration and absolutely-overflow check runs before each message, so the delayed handoff cuts
+    // segments at the same thresholds as real-time writing.
+    virtual srs_error_t flush_startup_audio(bool rollover);
+    // Write the aggregate still cached through the ordinary audio-only rule, cutting the segment first
+    // when it is over the configured fragment and ratio. An empty aggregate is freed.
+    virtual srs_error_t flush_pending_startup_audio();
 };
 
 // HLS controller for fMP4 (.m4s) segments with init.mp4.
