@@ -4721,12 +4721,15 @@ VOID TEST(HlsStartupFailureTest, PartialStartupWriteDiscardsOnlyTheOpenSegment)
     std::string failed_tmp = muxer->current_->tmppath();
     std::string failed_file = muxer->current_->fullpath();
     factory.writes_ = 0;
-    factory.fail_after_ = 1;
+    // PAT and PMT are two writes, then the 320-byte aggregate needs two PES packets: the fourth
+    // write fails after the first PES packet, so the failed file ends with a partial PES.
+    factory.fail_after_ = 3;
     factory.fail_ = true;
 
     err = controller->on_unpublish();
     EXPECT_EQ(ERROR_SYSTEM_FILE_WRITE, srs_error_code(err));
     srs_freep(err);
+    EXPECT_EQ(3, factory.writes_);
 
     EXPECT_EQ(1, muxer->segments_->size());
     EXPECT_TRUE(SrsPath().exists(good_file));
@@ -4793,11 +4796,13 @@ VOID TEST(HlsStartupFailureTest, FailedFirstVideoFlushReleasesTheCachedNal)
 
     SrsUniquePtr<SrsFormat> format(new SrsFormat());
     factory.writes_ = 0;
-    factory.fail_after_ = 1;
+    // PAT and PMT are written, so the failed temp advertises video; the first video PES then fails.
+    factory.fail_after_ = 2;
     factory.fail_ = true;
     err = hls_startup_write_video_codec(controller.get(), format.get(), 0, SrsVideoCodecIdAVC);
     EXPECT_TRUE(err != srs_success);
     srs_freep(err);
+    EXPECT_EQ(2, factory.writes_);
 
     EXPECT_TRUE(controller->tsmc_->video_ == NULL);
     EXPECT_FALSE(muxer->is_segment_open());
