@@ -46,6 +46,14 @@ using namespace std;
 // reset the piece id when deviation overflow this.
 #define SRS_JUMP_WHEN_PIECE_DEVIATION 20
 
+// The startup AAC that arrives before the first video media frame is retained up to this media span
+// and these payload bytes. Within the bound it is written with the first video frame into one segment,
+// whose first PMT declares both actual tracks. Beyond it, the audio is handed to the ordinary flow, so
+// a truly late video still starts a track-change entry. The span covers the observed 0.746s and 1.493s
+// prefixes and the 1.943s disconnect regression.
+#define SRS_HLS_STARTUP_AUDIO_MAX_DURATION_MS 2000
+#define SRS_HLS_STARTUP_AUDIO_MAX_BYTES (512 * 1024)
+
 // Build the full key URL by appending key_file to hls_key_url with proper query string handling.
 // If hls_key_url contains query string like "http://localhost:8080/?token=abc",
 // the result will be "http://localhost:8080/live/livestream-0.key?token=abc"
@@ -1519,6 +1527,16 @@ srs_error_t SrsHlsMuxer::update_video_codec(SrsVideoCodecId vcodec)
     return err;
 }
 
+void SrsHlsMuxer::mark_startup_video()
+{
+    // The merged first entry carries the startup AAC and the first video frame. Mark it like the
+    // first video-bearing segment after an audio-only entry, so its measured AAC span and the
+    // short-segment keep rule protect the entry when the first video DTS is below the minimum.
+    if (current_) {
+        current_->startup_video_ = true;
+    }
+}
+
 // CRITICAL: This method is called AFTER the source has been added to the source pool
 // in the fetch_or_create pattern (see PR 4449).
 //
@@ -2419,11 +2437,18 @@ SrsHlsController::SrsHlsController()
     previous_audio_dts_ = 0;
     aac_samples_ = 0;
 
+    startup_audio_active_ = false;
+    startup_audio_min_dts_ = 0x7fffffffffffffffLL;
+    startup_audio_max_dts_ = -0x7fffffffffffffffLL - 1;
+    startup_audio_bytes_ = 0;
+
     config_ = _srs_config;
 }
 
 SrsHlsController::~SrsHlsController()
 {
+    reset_startup_audio();
+
     srs_freep(muxer_);
     srs_freep(tsmc_);
 
@@ -2447,7 +2472,96 @@ srs_error_t SrsHlsController::initialize()
 
 void SrsHlsController::dispose()
 {
+    reset_startup_audio();
     muxer_->dispose();
+}
+
+void SrsHlsController::reset_startup_audio()
+{
+    for (size_t i = 0; i < startup_audio_.size(); i++) {
+        srs_freep(startup_audio_[i]);
+    }
+    startup_audio_.clear();
+
+    reset_startup_audio_tracking();
+    startup_audio_active_ = false;
+}
+
+void SrsHlsController::reset_startup_audio_tracking()
+{
+    startup_audio_min_dts_ = 0x7fffffffffffffffLL;
+    startup_audio_max_dts_ = -0x7fffffffffffffffLL - 1;
+    startup_audio_bytes_ = 0;
+}
+
+// Whether the retained startup media, measured from the earliest start to the latest end, exceeds
+// the byte or media-span bound. Invalid or duplicate timestamps stay bounded by bytes.
+static bool srs_hls_startup_over_bound(size_t bytes, int64_t min_dts, int64_t max_dts)
+{
+    if (bytes > (size_t)SRS_HLS_STARTUP_AUDIO_MAX_BYTES) {
+        return true;
+    }
+
+    if (min_dts <= max_dts && (max_dts - min_dts) / 90 > SRS_HLS_STARTUP_AUDIO_MAX_DURATION_MS) {
+        return true;
+    }
+
+    return false;
+}
+
+bool SrsHlsController::is_startup_audio_over_bound()
+{
+    return srs_hls_startup_over_bound(startup_audio_bytes_, startup_audio_min_dts_, startup_audio_max_dts_);
+}
+
+bool SrsHlsController::is_startup_audio_over_bound_at(int64_t video_dts)
+{
+    // The first video frame may arrive after a gap with no audio in between. Include its DTS in the
+    // span, so a short prefix is not glued to a much later video and stretches the first entry.
+    int64_t min_dts = startup_audio_min_dts_;
+    int64_t max_dts = startup_audio_max_dts_;
+    if (video_dts < min_dts) {
+        min_dts = video_dts;
+    }
+    if (video_dts > max_dts) {
+        max_dts = video_dts;
+    }
+    return srs_hls_startup_over_bound(startup_audio_bytes_, min_dts, max_dts);
+}
+
+srs_error_t SrsHlsController::flush_startup_audio()
+{
+    srs_error_t err = srs_success;
+
+    // The aggregate still being cached belongs to the ordinary flow and is newer than every retained
+    // group, so keep it aside while flushing the retained groups and restore it untouched afterwards.
+    // Otherwise setting the next retained group would overwrite and leak the pending tail.
+    SrsTsMessage *pending = tsmc_->audio_;
+    tsmc_->set_audio(NULL);
+
+    while (!startup_audio_.empty()) {
+        // The muxer frees a message it writes. Keep one it could not write, so cleanup or the next
+        // publish owns it, and stop to preserve the media order.
+        tsmc_->set_audio(startup_audio_.front());
+        startup_audio_.erase(startup_audio_.begin());
+
+        if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
+            if (tsmc_->audio_ != NULL) {
+                startup_audio_.insert(startup_audio_.begin(), tsmc_->audio_);
+            }
+            tsmc_->set_audio(pending);
+            return srs_error_wrap(err, "hls: flush startup audio");
+        }
+
+        if (tsmc_->audio_ != NULL) {
+            // No segment is open, so the message was not written.
+            startup_audio_.insert(startup_audio_.begin(), tsmc_->audio_);
+            break;
+        }
+    }
+
+    tsmc_->set_audio(pending);
+    return err;
 }
 
 int SrsHlsController::sequence_no()
@@ -2525,6 +2639,10 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
         return srs_error_wrap(err, "hls: segment open");
     }
 
+    // A new publish must not inherit any startup audio or tracking of the previous one.
+    reset_startup_audio();
+    startup_audio_active_ = true;
+
     // This config item is used in SrsHls, we just log its value here.
     // If enabled, directly turn FLV timestamp to TS DTS.
     // @remark It'll be reloaded automatically, because the origin hub will republish while reloading.
@@ -2540,6 +2658,16 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
 srs_error_t SrsHlsController::on_unpublish()
 {
     srs_error_t err = srs_success;
+
+    // A publisher that leaves before the first video media frame still keeps the startup audio it sent:
+    // hand it to the ordinary flow so the segment closes with that media, as an audio-only tail does.
+    if (startup_audio_active_) {
+        if ((err = flush_startup_audio()) != srs_success) {
+            return srs_error_wrap(err, "hls: flush startup audio");
+        }
+        reset_startup_audio_tracking();
+        startup_audio_active_ = false;
+    }
 
     if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
         return srs_error_wrap(err, "hls: flush audio");
@@ -2622,9 +2750,11 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
     }
 
     // write audio to cache.
+    int audio_payload_before = tsmc_->audio_ ? tsmc_->audio_->payload_->length() : 0;
     if ((err = tsmc_->cache_audio(frame, dts)) != srs_success) {
         return srs_error_wrap(err, "hls: cache audio");
     }
+    int audio_payload_added = tsmc_->audio_->payload_->length() - audio_payload_before;
 
     // Record the end of the frame in the cached message. A pure-audio segment finalized before the first video media
     // frame reports this measured end instead of the aggregate start DTS, which may be earlier by a whole aggregate.
@@ -2663,9 +2793,49 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
     }
     tsmc_->audio_->end_dts_ = dts + frame_duration;
 
+    // Retain the startup audio of this publish until the first video media frame or the bound. While it
+    // stays within the bound it is not written, so the segment can adopt the actual video codec and
+    // start with both tracks when the first video frame arrives. Complete aggregates are detached by
+    // the same rule the ordinary audio-only flow uses to flush them, preserving the grouping and the
+    // packet order. When the bound is reached first, the audio is handed to the ordinary flow.
+    if (startup_audio_active_) {
+        // Track each frame's start and end, not only the cached aggregate's first DTS, so duplicate,
+        // backward or invalid timestamps still count toward the bound.
+        int64_t frame_end_dts = dts + frame_duration;
+        if (dts < startup_audio_min_dts_) {
+            startup_audio_min_dts_ = dts;
+        }
+        if (frame_end_dts > startup_audio_max_dts_) {
+            startup_audio_max_dts_ = frame_end_dts;
+        }
+        startup_audio_bytes_ += audio_payload_added;
+
+        if (!muxer_->pure_audio() || !tsmc_->audio_ ||
+            dts - tsmc_->audio_->start_pts_ >= SRS_CONSTS_HLS_PURE_AUDIO_AGGREGATE) {
+            if (tsmc_->audio_) {
+                startup_audio_.push_back(tsmc_->audio_);
+                tsmc_->set_audio(NULL);
+            }
+        }
+
+        if (!is_startup_audio_over_bound()) {
+            return err;
+        }
+
+        srs_trace("hls: startup audio over bound, flush %d groups, %d bytes",
+                  (int)startup_audio_.size(), (int)startup_audio_bytes_);
+        if ((err = flush_startup_audio()) != srs_success) {
+            return srs_error_wrap(err, "hls: flush startup audio");
+        }
+        reset_startup_audio_tracking();
+        startup_audio_active_ = false;
+    }
+
     // First, update the duration of the segment, as we might reap the segment. The duration should
     // cover from the first frame to the last frame.
-    muxer_->update_duration(tsmc_->audio_->dts_);
+    if (tsmc_->audio_) {
+        muxer_->update_duration(tsmc_->audio_->dts_);
+    }
 
     // reap when current source is pure audio.
     // it maybe changed when stream info changed,
@@ -2709,13 +2879,49 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
     bool startup_audio_prefix = muxer_->pure_audio();
     bool startup_audio_written = false;
 
+    // A first video frame can arrive after the bound, for example after a timestamp gap with no audio
+    // in between. The media span would then include that gap, so release all retained startup audio to
+    // the ordinary flow before the codec is applied: the audio keeps its own entry and timestamps, and
+    // the video starts a new entry, as for any late video.
+    if (startup_audio_active_ && is_startup_audio_over_bound_at(dts)) {
+        srs_trace("hls: startup audio over bound at video dts=%" PRId64 ", flush %d groups", dts, (int)startup_audio_.size());
+        if ((err = flush_startup_audio()) != srs_success) {
+            return srs_error_wrap(err, "hls: flush startup audio");
+        }
+        // Write the aggregate still being cached into the same audio-only entry, in order.
+        if (tsmc_->audio_) {
+            if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
+                return srs_error_wrap(err, "hls: flush startup audio");
+            }
+        }
+        reset_startup_audio_tracking();
+        startup_audio_active_ = false;
+    }
+
     // Apply the codec at the first video media frame, before the frame is cached, so an audio-only segment written
-    // before it is finalized and the new segment's initial PMT advertises the real codec.
+    // before it is finalized and the new segment's initial PMT advertises the real codec. When no audio was written
+    // yet because it is still retained, this keeps the current segment and its first PMT commands both tracks.
     if (muxer_->latest_vcodec() != frame->vcodec()->id_) {
         srs_trace("HLS: Switch video codec %d(%s) to %d(%s)", muxer_->latest_vcodec(), srs_video_codec_id2str(muxer_->latest_vcodec()).c_str(),
                   frame->vcodec()->id_, srs_video_codec_id2str(frame->vcodec()->id_).c_str());
         if ((err = muxer_->update_video_codec(frame->vcodec()->id_)) != srs_success) {
             return srs_error_wrap(err, "hls: update video codec");
+        }
+    }
+
+    // The startup audio retained before the first video media frame belongs to this segment. Write it
+    // now that the codec is applied, so the segment's first PMT declares both tracks and the audio
+    // precedes the first frame. This is empty when the bound was already reached and the audio was
+    // handed to the ordinary flow.
+    if (startup_audio_active_) {
+        size_t retained = startup_audio_.size();
+        if ((err = flush_startup_audio()) != srs_success) {
+            return srs_error_wrap(err, "hls: flush startup audio");
+        }
+        reset_startup_audio_tracking();
+        startup_audio_active_ = false;
+        if (retained > 0) {
+            startup_audio_written = true;
         }
     }
 
@@ -2729,6 +2935,13 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
             return srs_error_wrap(err, "hls: flush startup audio");
         }
         startup_audio_written = true;
+    }
+
+    // The merged first entry carries the startup AAC and the first video frame even when the previous
+    // published entry was not audio-only. Mark it as a startup video segment, so the measured AAC span
+    // and the short-segment keep rule protect the entry, as they do after an audio-only prelude.
+    if (startup_audio_prefix && startup_audio_written) {
+        muxer_->mark_startup_video();
     }
 
     // write video to cache.
