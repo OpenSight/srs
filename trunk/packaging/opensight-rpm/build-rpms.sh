@@ -30,7 +30,7 @@ Options:
   --source-dir DIR    Directory with the pinned source archives (required)
   --out-dir DIR       Output directory (default: <this dir>/dist)
   --release RELEASE   Override both packages with an exact Release string,
-                      for example 1.2.20261125.el10 (default: sources.lock.json)
+                      for example 2.2.20261130.el10 (default: sources.lock.json)
   --jobs N            Parallel build jobs (default: host CPU count)
   --base-image IMAGE  Override the pinned AlmaLinux base image
   --no-build-image    Reuse an existing builder image tag

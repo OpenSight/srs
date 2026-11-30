@@ -4,10 +4,10 @@
 # LVR owns systemd units, configuration, logging and version selection.
 #
 # Build with: rpmbuild -bb --target x86_64_v2 \
-#                --define 'opensight_release 1.1.20261125.el10' ...
+#                --define 'opensight_release 2.1.20261130.el10' ...
 # The build must run on AlmaLinux 10.2 x86_64_v2 (see Containerfile).
 
-%global source_root srs-77c14a5eab4849832ecc1833ddfdd70479f3d74c
+%global source_root srs-f0261c58026ea1013161739222d4dbe97f3de5e9
 %global opensight_flags -march=x86-64-v2 -mtune=generic
 
 # Everything statically linked into the executable: SRS itself (MIT), the
@@ -21,7 +21,7 @@
 # rebuild of this spec or its source RPM reproduces the verified release.  The
 # provider build passes an explicit define (see release.py); the lifecycle test
 # overrides it with a newer packaging revision to exercise an upgrade.
-%{!?opensight_release:%global opensight_release 1.1.20261125.el10}
+%{!?opensight_release:%global opensight_release 2.1.20261130.el10}
 
 # Ship no debuginfo and no loader build-id aliases: the package has a closed
 # payload allowlist and must not own paths outside it.
@@ -35,7 +35,7 @@ Release:        %{opensight_release}
 Summary:        OpenSight SRS 7 media server executable
 License:        %{opensight_license}
 URL:            https://github.com/OpenSight/srs
-Source0:        srs-77c14a5eab4849832ecc1833ddfdd70479f3d74c.zip
+Source0:        srs-f0261c58026ea1013161739222d4dbe97f3de5e9.zip
 Source1:        sources.lock.json
 Source2:        verify-sources.py
 Source3:        LGPL-2.1.txt
@@ -150,6 +150,8 @@ python3 -I %{SOURCE7} --lock %{SOURCE1} --name srs7 \
 %license %{_licensedir}/%{name}/CORRESPONDING-SOURCE
 
 %changelog
+* Mon Nov 30 2026 OpenSight <opensource@opensight.cn> - 7.0.218-2.1.20261130.el10
+- Publish the audio-first HLS startup fix from merged source f0261c5.
 * Wed Nov 25 2026 OpenSight <opensource@opensight.cn> - 7.0.218-1.1.20261125.el10
 - Publish the verified runtime RPM under the OpenSight release convention.
 * Tue Nov 24 2026 OpenSight <opensource@opensight.cn> - 7.0.218-1

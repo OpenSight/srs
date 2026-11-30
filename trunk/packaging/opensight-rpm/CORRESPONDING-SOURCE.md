@@ -14,7 +14,7 @@ SHA-256 不会与构建使用的字节脱节。
 | 包 | 版本 | 公开源码归档 | SHA-256 | 大小 |
 | --- | --- | --- | --- | ---: |
 | `opensight-srs6` | 6.0.184 | `https://opensight-public.oss-cn-hangzhou.aliyuncs.com/software/srs-opensight-v6.0-20260222.zip` | `366cc70ef07799ef162b5c6f07b4660ea6e45cef41bbdc02173d13a7a7edfb57` | 34,397,478 |
-| `opensight-srs7` | 7.0.218 | `https://codeload.github.com/OpenSight/srs/zip/77c14a5eab4849832ecc1833ddfdd70479f3d74c` | `60570ffdbd5f478d1b0485ae3b89d4b506cd893904ed5baec2cb629757e11849` | 36,779,987 |
+| `opensight-srs7` | 7.0.218 | `https://codeload.github.com/OpenSight/srs/zip/f0261c58026ea1013161739222d4dbe97f3de5e9` | `2ea87e4446a665355362dc73900af8a516766ff30b903746f82ba93ebe4f6a7a` | 36,858,155 |
 
 这些归档已经包含静态链接进可执行文件的全部组件源码：SRS、OpenSSL 1.1.1l、
 SRT（v6 1.5.3 / v7 1.5.6）、libsrtp 2.3.0、FFmpeg 4.2、Opus 1.3.1、State
