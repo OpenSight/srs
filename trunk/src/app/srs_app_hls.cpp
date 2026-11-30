@@ -2143,6 +2143,36 @@ srs_error_t SrsHlsMuxer::segment_close(bool keep_short)
     return err;
 }
 
+bool SrsHlsMuxer::discard_segment()
+{
+    if (!current_) {
+        srs_warn("ignore the segment discard, for segment is not open.");
+        return false;
+    }
+
+    // The write may have stopped in the middle of a PES or TS packet, so the temp file must never
+    // be published or written again. Published segments are untouched.
+    if (current_->writer_) {
+        current_->writer_->close();
+    }
+
+    srs_error_t err = current_->unlink_tmpfile();
+    if (err != srs_success) {
+        srs_warn("ignore unlink discarded tmp ts failed %s", srs_error_desc(err).c_str());
+        srs_freep(err);
+    }
+    srs_freep(current_);
+
+    // The discarded segment owns none of the media written into it, and the next segment starts a
+    // new track set and duration.
+    current_written_ = false;
+    video_written_in_publish_ = false;
+    written_audio_start_ms_ = -1;
+    written_audio_end_ms_ = -1;
+
+    return true;
+}
+
 srs_error_t SrsHlsMuxer::do_segment_close(bool keep_short)
 {
     srs_error_t err = srs_success;
@@ -2493,9 +2523,11 @@ void SrsHlsController::reset_startup_audio()
     startup_audio_.clear();
 
     // A failed unpublish or close can leave the aggregate still cached. It belongs to the old
-    // publication, so free it here instead of writing it into the next publication's segment.
+    // publication, so free it here instead of writing it into the next publication's segment. A
+    // failed first-video flush can likewise leave its NAL payload cached.
     if (tsmc_) {
         srs_freep(tsmc_->audio_);
+        srs_freep(tsmc_->video_);
     }
 
     reset_startup_audio_tracking();
@@ -2544,7 +2576,19 @@ bool SrsHlsController::is_startup_audio_over_bound_at(int64_t video_dts)
     return srs_hls_startup_over_bound(startup_audio_bytes_, min_dts, max_dts);
 }
 
-srs_error_t SrsHlsController::flush_startup_audio(bool rollover)
+void SrsHlsController::discard_startup_media()
+{
+    // The write that failed may have stopped in the middle of the segment. Free everything this
+    // publication still owns, then throw away only the in-progress temp file: published segments
+    // stay as they are, and end-of-stream or a republish can never replay into the failed file.
+    reset_startup_audio();
+
+    if (!muxer_->discard_segment()) {
+        srs_trace("hls: startup write failed without an open segment");
+    }
+}
+
+srs_error_t SrsHlsController::flush_startup_audio()
 {
     srs_error_t err = srs_success;
 
@@ -2566,36 +2610,24 @@ srs_error_t SrsHlsController::flush_startup_audio(bool rollover)
             continue;
         }
 
-        // Mirror the ordinary audio-only flow: update the duration and cut the segment before writing
-        // the next aggregate when it is over the configured fragment and ratio.
-        if (rollover) {
-            muxer_->update_duration(msg->dts_);
-            if (muxer_->is_segment_absolutely_overflow()) {
-                if ((err = reap_segment()) != srs_success) {
-                    startup_audio_.insert(startup_audio_.begin(), msg);
-                    tsmc_->set_audio(pending);
-                    return srs_error_wrap(err, "hls: reap startup audio");
-                }
-            }
-        }
-
-        // The muxer frees a message it writes. Keep one it could not write, so cleanup or the next
-        // publish owns it, and stop to preserve the media order.
         tsmc_->set_audio(msg);
         if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
-            if (tsmc_->audio_ != NULL) {
-                startup_audio_.insert(startup_audio_.begin(), tsmc_->audio_);
-            }
-            tsmc_->set_audio(pending);
-            return srs_error_wrap(err, "hls: flush startup audio");
+            // The group may have written a prefix of its PES. Never retry it in this file, and never
+            // keep it for the next publication. The detached pending tail belongs to this failed
+            // attempt too, so free it explicitly before discard releases the attached message.
+            srs_error_t cause = srs_error_wrap(err, "hls: flush startup audio");
+            srs_freep(pending);
+            discard_startup_media();
+            return cause;
         }
 
         if (tsmc_->audio_ != NULL) {
-            // A nonempty message was not written. Treat it as a failure instead of returning success
-            // and letting the caller claim the retained audio was handed to the flow.
-            startup_audio_.insert(startup_audio_.begin(), tsmc_->audio_);
-            tsmc_->set_audio(pending);
-            return srs_error_new(ERROR_HLS_WRITE_FAILED, "hls: startup audio not written, segment is not open");
+            // A nonempty message was not written, so there is no segment to hand the media to. Fail
+            // instead of returning success and letting the caller claim the handoff completed.
+            srs_error_t cause = srs_error_new(ERROR_HLS_WRITE_FAILED, "hls: startup audio not written, segment is not open");
+            srs_freep(pending);
+            discard_startup_media();
+            return cause;
         }
     }
 
@@ -2618,24 +2650,18 @@ srs_error_t SrsHlsController::flush_pending_startup_audio()
         return err;
     }
 
-    // Apply the ordinary audio-only rule that the retained startup audio bypassed while it was held
-    // back: update the duration and cut the segment before writing the aggregate when it overflows.
-    muxer_->update_duration(tsmc_->audio_->dts_);
-    if (muxer_->is_segment_absolutely_overflow()) {
-        if ((err = reap_segment()) != srs_success) {
-            return srs_error_wrap(err, "hls: reap startup audio");
-        }
+    if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
+        srs_error_t cause = srs_error_wrap(err, "hls: flush startup audio");
+        discard_startup_media();
+        return cause;
     }
 
+    // The muxer also reports success without freeing a message when no segment is open, so a
+    // nonempty message still cached here was not written.
     if (tsmc_->audio_) {
-        if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
-            return srs_error_wrap(err, "hls: flush startup audio");
-        }
-        // The muxer also reports success without freeing a message when no segment is open, so a
-        // nonempty message still cached here was not written.
-        if (tsmc_->audio_) {
-            return srs_error_new(ERROR_HLS_WRITE_FAILED, "hls: startup audio not written, segment is not open");
-        }
+        srs_error_t cause = srs_error_new(ERROR_HLS_WRITE_FAILED, "hls: startup audio not written, segment is not open");
+        discard_startup_media();
+        return cause;
     }
 
     return err;
@@ -2698,6 +2724,10 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
     // for the HLS donot requires the EXT-X-MEDIA-SEQUENCE be monotonically increase.
     bool recover = config_->get_hls_recover(vhost);
 
+    // A new publish must not inherit any media or tracking of the previous one, including a tail a
+    // failed flush left cached. Do this before the muxer drops the previously open segment.
+    reset_startup_audio();
+
     if ((err = muxer_->on_publish(req)) != srs_success) {
         return srs_error_wrap(err, "muxer publish");
     }
@@ -2716,8 +2746,7 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
         return srs_error_wrap(err, "hls: segment open");
     }
 
-    // A new publish must not inherit any startup audio or tracking of the previous one.
-    reset_startup_audio();
+    reset_startup_audio_tracking();
     startup_audio_active_ = true;
 
     // This config item is used in SrsHls, we just log its value here.
@@ -2738,21 +2767,38 @@ srs_error_t SrsHlsController::on_unpublish()
 
     // A publisher that leaves before the first video media frame still keeps the startup audio it sent:
     // hand it to the ordinary flow so the segment closes with that media, as an audio-only tail does.
+    // Only a publication that actually retained startup media uses the scoped pending flush below;
+    // an established publication keeps the ordinary failure behavior.
+    bool startup_pending = startup_audio_active_ && startup_audio_bytes_ > 0;
     if (startup_audio_active_) {
-        if ((err = flush_startup_audio(true)) != srs_success) {
+        if ((err = flush_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
         reset_startup_audio_tracking();
         startup_audio_active_ = false;
     }
 
-    if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
+    if (startup_pending) {
+        // The aggregate this publication retained last is the actual tail. It may fail after a partial
+        // PES was written, so use the same scoped discard instead of leaving a failed open segment.
+        if ((err = flush_pending_startup_audio()) != srs_success) {
+            return srs_error_wrap(err, "hls: flush startup audio");
+        }
+    } else if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
+        // Ending the publication releases any video payload a failed flush left; the audio tail is
+        // kept, as before, for a republish of the same stream.
+        srs_freep(tsmc_->video_);
         return srs_error_wrap(err, "hls: flush audio");
     }
 
     if ((err = muxer_->segment_close()) != srs_success) {
+        reset_startup_audio();
         return srs_error_wrap(err, "hls: segment close");
     }
+
+    // The publication is over. No startup media may survive it, even when hls_dispose is zero and
+    // dispose() will not reach the controller.
+    reset_startup_audio();
 
     if ((err = muxer_->on_unpublish()) != srs_success) {
         return srs_error_wrap(err, "muxer unpublish");
@@ -2819,12 +2865,14 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
         dts = shared_audio->timestamp_ * 90;
     }
 
-    // Refresh the codec ASAP. Startup retention is AAC-only: an MP3 prefix takes the ordinary audio-only
-    // path. When the codec changes while AAC is retained, hand every retained group and the pending
-    // aggregate to the flow under the old AAC codec first, then apply the new codec, so queued AAC keeps
-    // the PMT it was decoded with.
-    if (muxer_->latest_acodec() != frame->acodec()->id_ && frame->acodec()->id_ != SrsAudioCodecIdAAC && startup_audio_active_) {
-        if ((err = flush_startup_audio(true)) != srs_success) {
+    // Startup retention is AAC-only: an MP3 prefix takes the ordinary audio-only path. When the codec
+    // changes while AAC is retained, hand every retained group and the pending aggregate to the flow
+    // under the old AAC codec first, then apply the new codec, so queued AAC keeps the PMT it was
+    // decoded with. A frame without media does not change the codec.
+    bool frame_has_payload = frame->nb_samples_ > 0;
+    if (frame_has_payload && muxer_->latest_acodec() != frame->acodec()->id_ &&
+        frame->acodec()->id_ != SrsAudioCodecIdAAC && startup_audio_active_) {
+        if ((err = flush_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
         if ((err = flush_pending_startup_audio()) != srs_success) {
@@ -2834,18 +2882,21 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
         startup_audio_active_ = false;
     }
 
-    if (muxer_->latest_acodec() != frame->acodec()->id_) {
-        srs_trace("HLS: Switch audio codec %d(%s) to %d(%s)", muxer_->latest_acodec(), srs_audio_codec_id2str(muxer_->latest_acodec()).c_str(),
-                  frame->acodec()->id_, srs_audio_codec_id2str(frame->acodec()->id_).c_str());
-        muxer_->set_latest_acodec(frame->acodec()->id_);
-    }
-
     // write audio to cache.
     int audio_payload_before = tsmc_->audio_ ? tsmc_->audio_->payload_->length() : 0;
     if ((err = tsmc_->cache_audio(frame, dts)) != srs_success) {
         return srs_error_wrap(err, "hls: cache audio");
     }
     int audio_payload_added = tsmc_->audio_->payload_->length() - audio_payload_before;
+
+    // Refresh the codec only once the frame actually contributed media. A zero-sample AAC frame
+    // before the sequence header must not make a later video-only publication advertise an audio
+    // track, and must not change the codec of the aggregate it joined.
+    if (audio_payload_added > 0 && muxer_->latest_acodec() != frame->acodec()->id_) {
+        srs_trace("HLS: Switch audio codec %d(%s) to %d(%s)", muxer_->latest_acodec(), srs_audio_codec_id2str(muxer_->latest_acodec()).c_str(),
+                  frame->acodec()->id_, srs_audio_codec_id2str(frame->acodec()->id_).c_str());
+        muxer_->set_latest_acodec(frame->acodec()->id_);
+    }
 
     // Record the end of the frame in the cached message. A pure-audio segment finalized before the first video media
     // frame reports this measured end instead of the aggregate start DTS, which may be earlier by a whole aggregate.
@@ -2902,6 +2953,14 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
         }
         startup_audio_bytes_ += audio_payload_added;
 
+        // While the media is retained, still apply the ordinary per-frame duration check with the
+        // current aggregate's first DTS. The ordinary flow would cut before this aggregate's followers
+        // arrive, leaving a one-frame aggregate in the new segment, so stop retaining at that exact
+        // frame instead of replaying completed groups through a separate approximation.
+        int64_t aggregate_start = tsmc_->audio_->dts_;
+        muxer_->update_duration(aggregate_start);
+        bool ordinary_cut = muxer_->is_segment_absolutely_overflow();
+
         if (!muxer_->pure_audio() || !tsmc_->audio_ ||
             dts - tsmc_->audio_->start_pts_ >= SRS_CONSTS_HLS_PURE_AUDIO_AGGREGATE) {
             if (tsmc_->audio_) {
@@ -2910,13 +2969,16 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
             }
         }
 
-        if (!is_startup_audio_over_bound()) {
+        if (!ordinary_cut && !is_startup_audio_over_bound()) {
             return err;
         }
 
-        srs_trace("hls: startup audio over bound, flush %d groups, %d bytes",
-                  (int)startup_audio_.size(), (int)startup_audio_bytes_);
-        if ((err = flush_startup_audio(true)) != srs_success) {
+        srs_trace("hls: startup audio released, groups=%d, bytes=%d, ordinary_cut=%d",
+                  (int)startup_audio_.size(), (int)startup_audio_bytes_, ordinary_cut ? 1 : 0);
+        // Earlier completed groups are written in order without another rollover. The real pending
+        // tail then reaches the ordinary code below, which cuts at the same point as an unretained
+        // stream and flushes the one-frame aggregate into the new segment.
+        if ((err = flush_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
         reset_startup_audio_tracking();
@@ -2977,11 +3039,11 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
     // the video starts a new entry, as for any late video.
     if (startup_audio_active_ && is_startup_audio_over_bound_at(dts)) {
         srs_trace("hls: startup audio over bound at video dts=%" PRId64 ", flush %d groups", dts, (int)startup_audio_.size());
-        if ((err = flush_startup_audio(true)) != srs_success) {
+        if ((err = flush_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
-        // Write the aggregate still being cached into the same audio-only entry, in order, after the
-        // same duration and rollover rule the ordinary audio-only flow applies.
+        // Write the aggregate still being cached into the same audio-only entry, in order. The
+        // ordinary per-frame check already applied any cut that was due before this video arrived.
         if ((err = flush_pending_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
@@ -3006,9 +3068,9 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
     // handed to the ordinary flow.
     if (startup_audio_active_) {
         size_t retained = startup_audio_.size();
-        // This is the merge into the first video segment, so no rollover may split the retained
-        // startup audio from the first frame; the bounded prefix is written into this one segment.
-        if ((err = flush_startup_audio(false)) != srs_success) {
+        // This is the merge into the first video segment. Any cut the ordinary flow would have made
+        // was already applied while retaining, so the bounded prefix is written into this one segment.
+        if ((err = flush_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
         reset_startup_audio_tracking();
@@ -3024,7 +3086,9 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
     // written, which zeroes its duration and drops the entry with both the startup AAC and the first frame. Only the
     // startup prefix is reordered; established video keeps its existing interleaving.
     if (startup_audio_prefix && tsmc_->audio_ && tsmc_->audio_->dts_ <= dts) {
-        if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
+        // This flush may fail after partially writing its PES, so it needs the same scoped discard as
+        // the retained groups: never leave the failed temp as the segment the video is about to use.
+        if ((err = flush_pending_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
         startup_audio_written = true;
@@ -3064,6 +3128,14 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
 
     // flush video when got one
     if ((err = muxer_->flush_video(tsmc_)) != srs_success) {
+        // A failed first-video write may have left a partial segment and the NAL payload cached. The
+        // stream cannot use this segment; discard it and the payload so the end of the publication or
+        // a republish never publishes the partial file or reuses the frame.
+        if (startup_audio_prefix) {
+            srs_error_t cause = srs_error_wrap(err, "hls: flush video");
+            discard_startup_media();
+            return cause;
+        }
         return srs_error_wrap(err, "hls: flush video");
     }
 

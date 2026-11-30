@@ -696,6 +696,7 @@ class MockHlsMuxerForReapSegment : public ISrsHlsMuxer
     int segment_open_count_;
     int flush_video_count_;
     int flush_audio_count_;
+    int discard_segment_count_;
     srs_error_t segment_close_error_;
     srs_error_t segment_open_error_;
     srs_error_t flush_video_error_;
@@ -708,6 +709,7 @@ public:
         segment_open_count_ = 0;
         flush_video_count_ = 0;
         flush_audio_count_ = 0;
+        discard_segment_count_ = 0;
         segment_close_error_ = srs_success;
         segment_open_error_ = srs_success;
         flush_video_error_ = srs_success;
@@ -778,6 +780,12 @@ public:
         return srs_error_copy(flush_audio_error_);
     }
 
+    virtual bool discard_segment()
+    {
+        discard_segment_count_++;
+        return true;
+    }
+
     // Test helpers
     void set_segment_close_error(srs_error_t err)
     {
@@ -807,6 +815,7 @@ public:
     int get_segment_open_count() const { return segment_open_count_; }
     int get_flush_video_count() const { return flush_video_count_; }
     int get_flush_audio_count() const { return flush_audio_count_; }
+    int get_discard_segment_count() const { return discard_segment_count_; }
 };
 
 // Test: SrsHlsController::reap_segment success path
@@ -4273,9 +4282,10 @@ VOID TEST(HlsStartupDrainTest, EmptyAggregateDoesNotStopTheDrain)
     hls_startup_cleanup(stream);
 }
 
-// A nonempty group that the muxer does not write is a real failure: the drain must report it, keep the
-// media in its original order, and restore the pending tail instead of claiming completion.
-VOID TEST(HlsStartupDrainTest, NonemptyUnwrittenGroupFailsAndKeepsOrder)
+// A nonempty group that the muxer does not write is a real failure: the drain must report it,
+// discard the in-progress segment, and release the media instead of claiming completion or keeping
+// it for a retry in the same file.
+VOID TEST(HlsStartupDrainTest, NonemptyUnwrittenGroupFailsAndDiscards)
 {
     SrsHlsController controller;
 
@@ -4283,41 +4293,30 @@ VOID TEST(HlsStartupDrainTest, NonemptyUnwrittenGroupFailsAndKeepsOrder)
     srs_freep(controller.muxer_);
     controller.muxer_ = mock_muxer;
 
-    SrsTsMessage *first = hls_startup_make_message(0, 17);
-    SrsTsMessage *second = hls_startup_make_message(720 * 90, 19);
-    controller.startup_audio_.push_back(first);
-    controller.startup_audio_.push_back(second);
+    controller.startup_audio_.push_back(hls_startup_make_message(0, 17));
+    controller.startup_audio_.push_back(hls_startup_make_message(720 * 90, 19));
     controller.startup_audio_bytes_ = 36;
     controller.tsmc_->audio_ = hls_startup_make_message(1440 * 90, 11);
-    SrsTsMessage *pending = controller.tsmc_->audio_;
 
     // The mock reports success but does not free the message, as the muxer does for an empty payload
     // or a closed segment. The drain must not treat that as written.
-    srs_error_t err = controller.flush_startup_audio(false);
+    srs_error_t err = controller.flush_startup_audio();
     EXPECT_TRUE(err != srs_success);
     srs_freep(err);
 
-    ASSERT_EQ(2, (int)controller.startup_audio_.size());
-    EXPECT_EQ(first, controller.startup_audio_[0]);
-    EXPECT_EQ(second, controller.startup_audio_[1]);
-    EXPECT_EQ(pending, controller.tsmc_->audio_);
+    EXPECT_TRUE(controller.startup_audio_.empty());
+    EXPECT_TRUE(controller.tsmc_->audio_ == NULL);
+    EXPECT_FALSE(controller.startup_audio_active_);
+    EXPECT_EQ(1, mock_muxer->get_discard_segment_count());
 
     // The pending handoff has the same rule: a nonempty aggregate the muxer does not write is a
-    // failure, so the caller cannot switch codecs and append the next one to the old message.
-    srs_freep(controller.startup_audio_[0]);
-    srs_freep(controller.startup_audio_[1]);
-    controller.startup_audio_.clear();
-    SrsTsMessage *pending_tail = hls_startup_make_message(1440 * 90, 11);
-    srs_freep(controller.tsmc_->audio_);
-    controller.tsmc_->audio_ = pending_tail;
+    // failure that discards the segment and releases the tail.
+    controller.tsmc_->audio_ = hls_startup_make_message(1440 * 90, 11);
     err = controller.flush_pending_startup_audio();
     EXPECT_TRUE(err != srs_success);
     srs_freep(err);
-    EXPECT_EQ(pending_tail, controller.tsmc_->audio_);
-
-    controller.reset_startup_audio();
-    EXPECT_TRUE(controller.startup_audio_.empty());
     EXPECT_TRUE(controller.tsmc_->audio_ == NULL);
+    EXPECT_EQ(2, mock_muxer->get_discard_segment_count());
 }
 
 // The audio codec of a publication must not leak into the next one: a video-only republish must
@@ -4365,9 +4364,9 @@ VOID TEST(HlsStartupBoundTest, VideoOnlyRepublishDoesNotDeclareThePreviousAac)
     hls_startup_cleanup(stream);
 }
 
-// A failed unpublish keeps the partial aggregate for cleanup instead of losing it. The next publish
-// releases it as media of the old publication before writing anything of the new one.
-VOID TEST(HlsStartupBoundTest, FailedUnpublishKeepsThePartialTailForTheNextPublish)
+// A failed unpublish of a retained startup tail may have partially written its PES, so it discards the
+// in-progress segment and releases the tail. The next publish starts clean instead of inheriting it.
+VOID TEST(HlsStartupBoundTest, FailedPendingTailUnpublishDiscardsForTheNextPublish)
 {
     srs_error_t err;
     const std::string stream = "hls-unpublish-failure";
@@ -4384,9 +4383,8 @@ VOID TEST(HlsStartupBoundTest, FailedUnpublishKeepsThePartialTailForTheNextPubli
     HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 1, 23, 0, 10));
     ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
     EXPECT_TRUE(controller->startup_audio_.empty());
-    SrsTsMessage *tail = controller->tsmc_->audio_;
 
-    // The unpublish flush fails; the tail must stay owned and unchanged.
+    // The unpublish flush fails; the failed attempt is discarded rather than replayed.
     MockHlsMuxerForReapSegment *mock_muxer = new MockHlsMuxerForReapSegment();
     mock_muxer->set_flush_audio_error(srs_error_new(ERROR_HLS_WRITE_FAILED, "flush failed"));
     srs_freep(controller->muxer_);
@@ -4395,7 +4393,10 @@ VOID TEST(HlsStartupBoundTest, FailedUnpublishKeepsThePartialTailForTheNextPubli
     err = controller->on_unpublish();
     EXPECT_TRUE(err != srs_success);
     srs_freep(err);
-    EXPECT_EQ(tail, controller->tsmc_->audio_);
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_EQ(1, mock_muxer->get_discard_segment_count());
 
     // A new publication must not inherit the old tail or its retained audio.
     HELPER_ASSERT_SUCCESS(controller->on_publish(&req));
@@ -4617,15 +4618,461 @@ VOID TEST(HlsStartupOracleTest, PesDtsIsDecodedWhenPtsDiffers)
     EXPECT_EQ(500 * 90, (int)hls_startup_first_pes_dts(data, 0x100));
 
     // The same PES flags with an adaptation field that leaves only its PTS: there is no complete DTS,
-    // so the oracle must not return one from adjacent bytes.
+    // so the oracle must not return one from adjacent bytes. Keep a valid start code and flags at the
+    // payload offset, with 13 bytes left: enough for the flags but not for the five DTS bytes.
     pkt[3] = 0x30; // Adaptation field and payload.
     pkt[4] = 170;
     pkt[5] = 0x00;
-    pes = pkt + 4 + 1 + 170;
-    memcpy(pes, pkt + 4, 8);
-    pes[6] = 0x80;
-    pes[7] = 0xC0;
-    pes[8] = 0x0A;
+    memset(pkt + 175, 0xFF, 13);
+    pkt[175] = 0x00;
+    pkt[176] = 0x00;
+    pkt[177] = 0x01;
+    pkt[178] = 0xE0;
+    pkt[179] = 0x00;
+    pkt[180] = 0x00;
+    pkt[181] = 0x80; // Marker bits.
+    pkt[182] = 0xC0; // PTS and DTS.
+    pkt[183] = 0x0A;
     std::string short_data((char *)pkt, sizeof(pkt));
     EXPECT_EQ(-1, (int)hls_startup_first_pes_dts(short_data, 0x100));
+}
+
+// A writer that can fail after a number of successful writes, so a PES may be partially written.
+class MockPartialFailingLiveFileWriter : public MockLiveFileWriter
+{
+public:
+    int *writes_;
+    int *fail_after_;
+    bool *fail_;
+
+    MockPartialFailingLiveFileWriter(int *live, int *writes, bool *fail, int *fail_after)
+        : MockLiveFileWriter(live), writes_(writes), fail_after_(fail_after), fail_(fail)
+    {
+    }
+    virtual ~MockPartialFailingLiveFileWriter() {}
+
+    virtual srs_error_t write(void *buf, size_t count, ssize_t *pnwrite)
+    {
+        if (*fail_ && *writes_ >= *fail_after_) {
+            return srs_error_new(ERROR_SYSTEM_FILE_WRITE, "mock partial write");
+        }
+        srs_error_t err = MockLiveFileWriter::write(buf, count, pnwrite);
+        if (err == srs_success) {
+            (*writes_)++;
+        }
+        return err;
+    }
+};
+
+class MockAppFactoryPartialFailingWriters : public SrsAppFactory
+{
+public:
+    int live_;
+    int writes_;
+    int fail_after_;
+    bool fail_;
+
+    MockAppFactoryPartialFailingWriters() : live_(0), writes_(0), fail_after_(1), fail_(false) {}
+    virtual ~MockAppFactoryPartialFailingWriters() {}
+
+    virtual ISrsFileWriter *create_file_writer() { return new MockPartialFailingLiveFileWriter(&live_, &writes_, &fail_, &fail_after_); }
+};
+
+// A drain write that fails after one TS packet must discard only the in-progress temp segment and
+// release the startup media. The end of the stream then has nothing to retry, and a republish starts
+// clean without duplicating the partially written prefix or losing the earlier published segment.
+VOID TEST(HlsStartupFailureTest, PartialStartupWriteDiscardsOnlyTheOpenSegment)
+{
+    srs_error_t err;
+    const std::string stream = "hls-partial-drain";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    MockAppFactoryPartialFailingWriters factory;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    muxer->app_factory_ = &factory;
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+
+    // A first, good publication: its segment must survive the later failure.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 746, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 846, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *good = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(good != NULL);
+    std::string good_file = good->fullpath();
+    EXPECT_TRUE(SrsPath().exists(good_file));
+
+    // Republish and retain one completed group plus a nonempty pending tail, then fail on the second
+    // TS packet of the group's PES.
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req));
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 55, 23, 0, 10));
+    ASSERT_FALSE(controller->startup_audio_.empty());
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+    ASSERT_TRUE(muxer->current_ != NULL);
+    std::string failed_tmp = muxer->current_->tmppath();
+    std::string failed_file = muxer->current_->fullpath();
+    factory.writes_ = 0;
+    factory.fail_after_ = 1;
+    factory.fail_ = true;
+
+    err = controller->on_unpublish();
+    EXPECT_EQ(ERROR_SYSTEM_FILE_WRITE, srs_error_code(err));
+    srs_freep(err);
+
+    EXPECT_EQ(1, muxer->segments_->size());
+    EXPECT_TRUE(SrsPath().exists(good_file));
+    EXPECT_FALSE(muxer->is_segment_open());
+    EXPECT_FALSE(SrsPath().exists(failed_tmp));
+    EXPECT_FALSE(SrsPath().exists(failed_file));
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    EXPECT_FALSE(controller->startup_audio_active_);
+
+    // The stream end runs again against the already discarded attempt: it must not retry or publish.
+    factory.fail_ = false;
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+    EXPECT_EQ(1, muxer->segments_->size());
+    EXPECT_FALSE(SrsPath().exists(failed_tmp));
+    EXPECT_FALSE(SrsPath().exists(failed_file));
+
+    // A clean republish publishes exactly one new merged segment, with no duplicated prefix from the
+    // failed file and no stale media.
+    HELPER_EXPECT_SUCCESS(controller->on_publish(&req));
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 55, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 746, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 846, SrsVideoCodecIdAVC));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    ASSERT_EQ(2, muxer->segments_->size());
+    SrsHlsSegment *again = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(1));
+    ASSERT_TRUE(again != NULL);
+    hls_startup_expect_merged_segment(again, SrsTsStreamVideoH264);
+    // The failed temp never became the published name, so the sequence number may be reused; the
+    // content must be only this clean publication, with no duplicated prefix from the failed file.
+    std::string again_data = hls_startup_read_file(again->fullpath());
+    EXPECT_EQ(2, hls_startup_count_pes(again_data, 0x100));
+    EXPECT_EQ(2, hls_startup_count_pes(again_data, 0x101));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A failed first-video flush discards the partial segment and the cached NAL payload, so a republish
+// opens a clean segment and never publishes the failed file or reuses the stale frame.
+VOID TEST(HlsStartupFailureTest, FailedFirstVideoFlushReleasesTheCachedNal)
+{
+    srs_error_t err;
+    const std::string stream = "hls-partial-video";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    MockAppFactoryPartialFailingWriters factory;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    muxer->app_factory_ = &factory;
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    ASSERT_TRUE(muxer->current_ != NULL);
+    std::string failed_tmp = muxer->current_->tmppath();
+    std::string failed_file = muxer->current_->fullpath();
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    factory.writes_ = 0;
+    factory.fail_after_ = 1;
+    factory.fail_ = true;
+    err = hls_startup_write_video_codec(controller.get(), format.get(), 0, SrsVideoCodecIdAVC);
+    EXPECT_TRUE(err != srs_success);
+    srs_freep(err);
+
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    EXPECT_FALSE(muxer->is_segment_open());
+    EXPECT_FALSE(SrsPath().exists(failed_tmp));
+    EXPECT_FALSE(SrsPath().exists(failed_file));
+
+    // A republish writes a normal video-only segment; the failed first frame is not there.
+    factory.fail_ = false;
+    HELPER_EXPECT_SUCCESS(controller->on_publish(&req));
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 0, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 100, SrsVideoCodecIdAVC));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_EQ(1, (int)pmts.size());
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamVideoH264, pmts[0][0]);
+    EXPECT_EQ(2, hls_startup_count_pes(data, 0x100));
+    EXPECT_EQ(0, hls_startup_count_pes(data, 0x101));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A zero-sample AAC frame must not make the segment advertise an audio track. A later video-only
+// publication must keep the video-only PMT and PCR.
+VOID TEST(HlsStartupFailureTest, ZeroSampleAacDoesNotCreateAnAudioTrack)
+{
+    srs_error_t err;
+    const std::string stream = "hls-zero-aac";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // 33 sample-less AAC frames are retained as one empty aggregate.
+    for (int i = 0; i < 33; i++) {
+        HELPER_ASSERT_SUCCESS(hls_startup_write_empty_aac(controller.get(), format.get(), i * 23));
+    }
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 746, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 846, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_EQ(1, (int)pmts.size());
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamVideoH264, pmts[0][0]);
+    EXPECT_EQ(0, hls_startup_count_pes(data, 0x101));
+    EXPECT_GE(hls_startup_count_pes(data, 0x100), 1);
+    EXPECT_TRUE(hls_startup_has_pcr(data, 0x100));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// One segment's boundary and group membership: recorded duration, number of audio PES (the 720ms
+// groups and the one-frame tails of an ordinary cut) and the first audio PTS.
+struct HlsStartupSegmentSignature {
+    int duration_ms;
+    int audio_pes;
+    int64_t first_pts;
+};
+
+static std::vector<HlsStartupSegmentSignature> hls_startup_segment_signatures(SrsHlsMuxer *muxer)
+{
+    std::vector<HlsStartupSegmentSignature> sigs;
+    for (int i = 0; i < muxer->segments_->size(); i++) {
+        SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(i));
+        if (!seg) {
+            continue;
+        }
+        std::string data = hls_startup_read_file(seg->fullpath());
+        HlsStartupSegmentSignature sig;
+        sig.duration_ms = (int)srsu2msi(seg->duration());
+        sig.audio_pes = hls_startup_count_pes(data, 0x101);
+        sig.first_pts = hls_startup_first_pes_dts(data, 0x101);
+        sigs.push_back(sig);
+    }
+    return sigs;
+}
+
+// Run the same valid AAC stream twice at a short supported fragment: once with startup retention and
+// once with it disabled, which is the ordinary per-input-frame flow. The segment boundaries and the
+// media grouped into each segment must be identical, not only the count or the presence of AAC.
+static void hls_startup_short_audio_signatures(const std::string &stream, int count, bool retain,
+                                               std::vector<HlsStartupSegmentSignature> *sigs)
+{
+    srs_error_t err;
+    hls_startup_cleanup(stream);
+
+    MockAppConfigHlsSmallFragment mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+    controller->startup_audio_active_ = retain;
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), count, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish());
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    *sigs = hls_startup_segment_signatures(muxer);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+VOID TEST(HlsStartupRolloverTest, ShortFragmentMatchesTheOrdinaryCutExactly)
+{
+    std::vector<HlsStartupSegmentSignature> ordinary, retained;
+    // 55 frames end right after the first ordinary cut; longer pure audio crosses several cuts.
+    hls_startup_short_audio_signatures("hls-ordinary-55", 55, false, &ordinary);
+    hls_startup_short_audio_signatures("hls-retained-55", 55, true, &retained);
+    ASSERT_EQ(ordinary.size(), retained.size());
+    ASSERT_GE((int)ordinary.size(), 2);
+    for (size_t i = 0; i < ordinary.size(); i++) {
+        EXPECT_EQ(ordinary[i].duration_ms, retained[i].duration_ms) << "segment " << i;
+        EXPECT_EQ(ordinary[i].audio_pes, retained[i].audio_pes) << "segment " << i;
+        EXPECT_EQ(ordinary[i].first_pts, retained[i].first_pts) << "segment " << i;
+    }
+
+    hls_startup_short_audio_signatures("hls-ordinary-200", 200, false, &ordinary);
+    hls_startup_short_audio_signatures("hls-retained-200", 200, true, &retained);
+    ASSERT_EQ(ordinary.size(), retained.size());
+    ASSERT_GE((int)ordinary.size(), 4);
+    for (size_t i = 0; i < ordinary.size(); i++) {
+        EXPECT_EQ(ordinary[i].duration_ms, retained[i].duration_ms) << "segment " << i;
+        EXPECT_EQ(ordinary[i].audio_pes, retained[i].audio_pes) << "segment " << i;
+        EXPECT_EQ(ordinary[i].first_pts, retained[i].first_pts) << "segment " << i;
+    }
+}
+
+// When no retained group is queued, the pending aggregate is the whole tail. Unpublish must use the
+// same scoped failure handling, not the ordinary flush that leaves the failed segment and tail cached.
+VOID TEST(HlsStartupFailureTest, PendingTailFailureAtUnpublishDiscardsTheSegment)
+{
+    srs_error_t err;
+    const std::string stream = "hls-partial-tail";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    MockAppFactoryPartialFailingWriters factory;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    muxer->app_factory_ = &factory;
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // Ten frames stay below the 720ms aggregate release, so only the pending tail exists.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 10, 23, 0, 10));
+    ASSERT_TRUE(controller->startup_audio_.empty());
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+
+    ASSERT_TRUE(muxer->current_ != NULL);
+    std::string failed_tmp = muxer->current_->tmppath();
+    std::string failed_file = muxer->current_->fullpath();
+    factory.writes_ = 0;
+    factory.fail_after_ = 1;
+    factory.fail_ = true;
+
+    err = controller->on_unpublish();
+    EXPECT_EQ(ERROR_SYSTEM_FILE_WRITE, srs_error_code(err));
+    srs_freep(err);
+
+    EXPECT_FALSE(muxer->is_segment_open());
+    EXPECT_FALSE(SrsPath().exists(failed_tmp));
+    EXPECT_FALSE(SrsPath().exists(failed_file));
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_EQ(0, (int)muxer->segments_->size());
+
+    // The ended publication has nothing left to retry.
+    factory.fail_ = false;
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+    EXPECT_EQ(0, (int)muxer->segments_->size());
+
+    // A clean republish writes the retained prefix and video into one segment, with no stale tail.
+    HELPER_EXPECT_SUCCESS(controller->on_publish(&req));
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 55, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 746, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 846, SrsVideoCodecIdAVC));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    ASSERT_EQ(1, (int)muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    hls_startup_expect_merged_segment(seg, SrsTsStreamVideoH264);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    EXPECT_EQ(2, hls_startup_count_pes(data, 0x101));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// The merged-first write_video flush of the pending tail is a startup write too: a partial failure
+// must discard the segment instead of letting the video frame reuse it.
+VOID TEST(HlsStartupFailureTest, PendingTailFailureInMergedFirstVideoDiscards)
+{
+    srs_error_t err;
+    const std::string stream = "hls-partial-merge";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    MockAppFactoryPartialFailingWriters factory;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    muxer->app_factory_ = &factory;
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 10, 23, 0, 10));
+    ASSERT_TRUE(controller->startup_audio_.empty());
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+
+    ASSERT_TRUE(muxer->current_ != NULL);
+    std::string failed_tmp = muxer->current_->tmppath();
+    std::string failed_file = muxer->current_->fullpath();
+    factory.writes_ = 0;
+    factory.fail_after_ = 1;
+    factory.fail_ = true;
+
+    err = hls_startup_write_video_codec(controller.get(), format.get(), 746, SrsVideoCodecIdAVC);
+    EXPECT_EQ(ERROR_SYSTEM_FILE_WRITE, srs_error_code(err));
+    srs_freep(err);
+
+    EXPECT_FALSE(muxer->is_segment_open());
+    EXPECT_FALSE(SrsPath().exists(failed_tmp));
+    EXPECT_FALSE(SrsPath().exists(failed_file));
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    EXPECT_FALSE(controller->startup_audio_active_);
+
+    // A republish publishes only a clean video-only entry; the unfinishable audio is gone.
+    factory.fail_ = false;
+    HELPER_EXPECT_SUCCESS(controller->on_publish(&req));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 0, SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 100, SrsVideoCodecIdAVC));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    ASSERT_EQ(1, (int)muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_EQ(1, (int)pmts.size());
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamVideoH264, pmts[0][0]);
+    EXPECT_EQ(0, hls_startup_count_pes(data, 0x101));
+    EXPECT_EQ(2, hls_startup_count_pes(data, 0x100));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
 }

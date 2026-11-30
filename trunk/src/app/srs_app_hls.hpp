@@ -250,6 +250,10 @@ public:
     virtual srs_error_t flush_video(SrsTsMessageCache *cache) = 0;
     virtual void update_duration(uint64_t dts) = 0;
     virtual srs_error_t segment_close() = 0;
+    // Discard the in-progress segment after a write may have partially failed: close its writer,
+    // unlink its temporary file, and free it without publishing or touching published segments.
+    // Returns whether a segment was open.
+    virtual bool discard_segment() = 0;
     virtual srs_error_t recover_hls() = 0;
 };
 
@@ -426,6 +430,8 @@ public:
     void update_duration(uint64_t dts);
     // Close segment(ts).
     virtual srs_error_t segment_close();
+    // Discard the in-progress segment without publishing it or changing published segments.
+    virtual bool discard_segment();
 
 // clang-format off
 SRS_DECLARE_PRIVATE: // clang-format on
@@ -765,14 +771,17 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // bound, so a video that arrives after a gap releases the audio to the ordinary flow first.
     virtual bool is_startup_audio_over_bound_at(int64_t video_dts);
     // Write the retained startup audio through the ordinary audio flow, in media order. The muxer
-    // takes ownership of a message it writes; one it could not write is kept for cleanup. Empty
-    // messages are freed without interrupting the drain. With rollover set, the ordinary audio-only
-    // duration and absolutely-overflow check runs before each message, so the delayed handoff cuts
-    // segments at the same thresholds as real-time writing.
-    virtual srs_error_t flush_startup_audio(bool rollover);
-    // Write the aggregate still cached through the ordinary audio-only rule, cutting the segment first
-    // when it is over the configured fragment and ratio. An empty aggregate is freed.
+    // takes ownership of a message it writes; empty messages are freed without interrupting the
+    // drain. A write failure may have written a prefix of the group, so the in-progress temp segment
+    // and all media still owned by this publication are discarded and are never replayed.
+    virtual srs_error_t flush_startup_audio();
+    // Write the aggregate still cached for the startup handoff. An empty aggregate is freed. A write
+    // failure discards the in-progress segment and the startup media like flush_startup_audio.
     virtual srs_error_t flush_pending_startup_audio();
+    // Release all media owned by a failed attempt and discard the in-progress temp segment without
+    // publishing it or touching published segments, so end-of-stream and republish cannot retry a
+    // partially written file or reuse stale media.
+    virtual void discard_startup_media();
 };
 
 // HLS controller for fMP4 (.m4s) segments with init.mp4.
