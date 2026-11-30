@@ -2163,6 +2163,10 @@ bool SrsHlsMuxer::discard_segment()
     }
     srs_freep(current_);
 
+    // The discarded segment was never listed, so reuse its sequence number, exactly as the invalid
+    // close path does. The next published entry then stays adjacent to the last good entry.
+    sequence_no_--;
+
     // The discarded segment owns none of the media written into it, and the next segment starts a
     // new track set and duration.
     current_written_ = false;
@@ -2477,6 +2481,7 @@ SrsHlsController::SrsHlsController()
     aac_samples_ = 0;
 
     startup_audio_active_ = false;
+    startup_cut_pending_ = false;
     startup_audio_min_dts_ = 0x7fffffffffffffffLL;
     startup_audio_max_dts_ = -0x7fffffffffffffffLL - 1;
     startup_audio_bytes_ = 0;
@@ -2532,6 +2537,7 @@ void SrsHlsController::reset_startup_audio()
 
     reset_startup_audio_tracking();
     startup_audio_active_ = false;
+    startup_cut_pending_ = false;
 }
 
 void SrsHlsController::reset_startup_audio_tracking()
@@ -2769,7 +2775,7 @@ srs_error_t SrsHlsController::on_unpublish()
     // hand it to the ordinary flow so the segment closes with that media, as an audio-only tail does.
     // Only a publication that actually retained startup media uses the scoped pending flush below;
     // an established publication keeps the ordinary failure behavior.
-    bool startup_pending = startup_audio_active_ && startup_audio_bytes_ > 0;
+    bool startup_pending = (startup_audio_active_ && startup_audio_bytes_ > 0) || startup_cut_pending_;
     if (startup_audio_active_) {
         if ((err = flush_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
@@ -2983,6 +2989,9 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
         }
         reset_startup_audio_tracking();
         startup_audio_active_ = false;
+        // The pending tail below is still the startup audio. Its first ordinary cut may write into
+        // a new temp after reaping, so keep the scoped discard armed until that cut completes.
+        startup_cut_pending_ = true;
     }
 
     // First, update the duration of the segment, as we might reap the segment. The duration should
@@ -2999,8 +3008,16 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
     // we use absolutely overflow of segment to make jwplayer/ffplay happy
     if (tsmc_->audio_ && muxer_->is_segment_absolutely_overflow()) {
         if ((err = reap_segment()) != srs_success) {
-            return srs_error_wrap(err, "hls: reap segment");
+            srs_error_t cause = srs_error_wrap(err, "hls: reap segment");
+            // The reap may have published the previous entry and then failed while writing the
+            // startup tail into the new temp. Discard only that temp and the pending tail; the
+            // already published entries stay.
+            if (startup_cut_pending_) {
+                discard_startup_media();
+            }
+            return cause;
         }
+        startup_cut_pending_ = false;
     }
 
     // for pure audio, aggregate some frame to one.
@@ -3015,8 +3032,16 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
     // it's ok for the hls overload, or maybe cause the audio corrupt,
     // which introduced by aggregate the audios to a big one.
     // @see https://github.com/ossrs/srs/issues/512
+    bool cut_writing_tail = startup_cut_pending_ && tsmc_->audio_ != NULL;
     if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
-        return srs_error_wrap(err, "hls: flush audio");
+        srs_error_t cause = srs_error_wrap(err, "hls: flush audio");
+        if (cut_writing_tail) {
+            discard_startup_media();
+        }
+        return cause;
+    }
+    if (cut_writing_tail) {
+        startup_cut_pending_ = false;
     }
 
     return err;
