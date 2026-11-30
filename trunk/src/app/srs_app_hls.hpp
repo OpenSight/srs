@@ -244,10 +244,16 @@ public:
     // finalized as its own audio-only entry and a new segment starts with the codec and a track-change discontinuity,
     // so the first video-bearing segment's first PMT advertises the real codec.
     virtual srs_error_t update_video_codec(SrsVideoCodecId vcodec) = 0;
+    // Mark the current segment as the first video-bearing one, so the measured AAC span protects its duration.
+    virtual void mark_startup_video() = 0;
     virtual srs_error_t flush_audio(SrsTsMessageCache *cache) = 0;
     virtual srs_error_t flush_video(SrsTsMessageCache *cache) = 0;
     virtual void update_duration(uint64_t dts) = 0;
     virtual srs_error_t segment_close() = 0;
+    // Discard the in-progress segment after a write may have partially failed: close its writer,
+    // unlink its temporary file, and free it without publishing or touching published segments.
+    // Returns whether a segment was open.
+    virtual bool discard_segment() = 0;
     virtual srs_error_t recover_hls() = 0;
 };
 
@@ -403,6 +409,7 @@ public:
     // the exact span of its written AAC frames, and the next segment starts with the codec and a track-change
     // discontinuity. An established segment with video media keeps its media and uses the regular PMT refresh.
     virtual srs_error_t update_video_codec(SrsVideoCodecId vcodec);
+    virtual void mark_startup_video();
     // Whether segment overflow,
     // that is whether the current segment duration>=(the segment in config)
     virtual bool is_segment_overflow();
@@ -423,6 +430,8 @@ public:
     void update_duration(uint64_t dts);
     // Close segment(ts).
     virtual srs_error_t segment_close();
+    // Discard the in-progress segment without publishing it or changing published segments.
+    virtual bool discard_segment();
 
 // clang-format off
 SRS_DECLARE_PRIVATE: // clang-format on
@@ -699,6 +708,27 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // Whether directly turn FLV timestamp to TS DTS.
     bool hls_dts_directly_;
 
+// clang-format off
+SRS_DECLARE_PRIVATE: // clang-format on
+    // The startup AAC aggregates of this publish retained before the first video media frame, with
+    // their original DTS/PTS/end timestamps and ADTS payload, in media order. They are not written
+    // while they stay within the bound, so the segment can adopt the actual video codec and start with
+    // both tracks when the first video frame arrives. When the bound is reached first, they are handed
+    // to the ordinary audio flow, which keeps its existing grouping, packet order and thresholds.
+    std::vector<SrsTsMessage *> startup_audio_;
+    // Whether the startup audio is still retained for this publish.
+    bool startup_audio_active_;
+    // Whether the retained startup audio left an actual nonempty pending tail in the ordinary flow and
+    // that tail has not been written yet. A write failure while it is armed may have partially written
+    // the tail, so it takes the same discard as the retained groups instead of a later replay. It is
+    // cleared whenever that tail is removed or successfully consumed.
+    bool startup_cut_pending_;
+    // The media span and the payload bytes of the retained startup audio, including the aggregate still
+    // being cached. They bound the retention even for duplicate, backward or invalid timestamps.
+    int64_t startup_audio_min_dts_;
+    int64_t startup_audio_max_dts_;
+    size_t startup_audio_bytes_;
+
 public:
     SrsHlsController();
     virtual ~SrsHlsController();
@@ -732,6 +762,31 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // then write the key frame to the new segment.
     // so, user must reap_segment then flush_video to hls muxer.
     virtual srs_error_t reap_segment();
+
+// clang-format off
+SRS_DECLARE_PRIVATE: // clang-format on
+    // Free the retained startup audio and reset its tracking, as a new publish and dispose do.
+    virtual void reset_startup_audio();
+    // Reset only the media-span and byte tracking, after the retained audio is handed to the flow.
+    virtual void reset_startup_audio_tracking();
+    // Whether the retained startup audio plus the aggregate still cached exceeds the media-span or
+    // byte bound.
+    virtual bool is_startup_audio_over_bound();
+    // Whether retaining the startup audio until a first video frame at the given DTS would exceed the
+    // bound, so a video that arrives after a gap releases the audio to the ordinary flow first.
+    virtual bool is_startup_audio_over_bound_at(int64_t video_dts);
+    // Write the retained startup audio through the ordinary audio flow, in media order. The muxer
+    // takes ownership of a message it writes; empty messages are freed without interrupting the
+    // drain. A write failure may have written a prefix of the group, so the in-progress temp segment
+    // and all media still owned by this publication are discarded and are never replayed.
+    virtual srs_error_t flush_startup_audio();
+    // Write the aggregate still cached for the startup handoff. An empty aggregate is freed. A write
+    // failure discards the in-progress segment and the startup media like flush_startup_audio.
+    virtual srs_error_t flush_pending_startup_audio();
+    // Release all media owned by a failed attempt and discard the in-progress temp segment without
+    // publishing it or touching published segments, so end-of-stream and republish cannot retry a
+    // partially written file or reuse stale media.
+    virtual void discard_startup_media();
 };
 
 // HLS controller for fMP4 (.m4s) segments with init.mp4.
