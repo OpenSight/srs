@@ -718,9 +718,10 @@ SRS_DECLARE_PRIVATE: // clang-format on
     std::vector<SrsTsMessage *> startup_audio_;
     // Whether the startup audio is still retained for this publish.
     bool startup_audio_active_;
-    // Whether the retained startup audio was just handed to the ordinary flow and its first cut has
-    // not completed yet. A write failure before that cut finishes may have partially written the
-    // pending tail, so it takes the same discard as the retained groups instead of a later replay.
+    // Whether the retained startup audio left an actual nonempty pending tail in the ordinary flow and
+    // that tail has not been written yet. A write failure while it is armed may have partially written
+    // the tail, so it takes the same discard as the retained groups instead of a later replay. It is
+    // cleared whenever that tail is removed or successfully consumed.
     bool startup_cut_pending_;
     // The media span and the payload bytes of the retained startup audio, including the aggregate still
     // being cached. They bound the retention even for duplicate, backward or invalid timestamps.

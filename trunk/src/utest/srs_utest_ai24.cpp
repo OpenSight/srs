@@ -5250,3 +5250,120 @@ VOID TEST(HlsStartupFailureTest, CutFromStartupReapFailureDiscardsTheNewTemp)
     controller->dispose();
     hls_startup_cleanup(stream);
 }
+
+// The bound can be crossed by the frame that also detaches the last retained group, so the release
+// leaves no pending tail. The handoff guard must stay clear then: a later established-stream write
+// failure keeps the ordinary behavior and must not discard the segment as a startup failure.
+VOID TEST(HlsStartupFailureTest, BoundExitWithoutTailKeepsTheGuardClear)
+{
+    srs_error_t err;
+    const std::string stream = "hls-bound-no-tail";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    MockAppFactoryPartialFailingWriters factory;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    muxer->app_factory_ = &factory;
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+
+    // 32 frames stay below the 720ms aggregate release. Moving the byte counter to the cap makes the
+    // next frame, which reaches 720ms and detaches the last group, cross the byte bound too.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 32, 23, 0, 10));
+    EXPECT_TRUE(controller->startup_audio_active_);
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+    controller->startup_audio_bytes_ = 512 * 1024;
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 1, 23, 32 * 23, 10));
+
+    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_FALSE(controller->startup_cut_pending_);
+
+    // A later established aggregate is cached, then its unpublish write fails after one TS packet.
+    // This is an ordinary write failure: the segment stays open and the tail remains cached.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 20, 23, 33 * 23, 100));
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+    ASSERT_TRUE(muxer->current_ != NULL);
+    std::string tmp = muxer->current_->tmppath();
+    factory.writes_ = 0;
+    factory.fail_after_ = 1;
+    factory.fail_ = true;
+
+    err = controller->on_unpublish();
+    EXPECT_EQ(ERROR_SYSTEM_FILE_WRITE, srs_error_code(err));
+    srs_freep(err);
+    EXPECT_EQ(1, factory.writes_);
+
+    EXPECT_TRUE(muxer->is_segment_open());
+    EXPECT_TRUE(controller->tsmc_->audio_ != NULL);
+    EXPECT_TRUE(SrsPath().exists(tmp));
+    EXPECT_FALSE(controller->startup_cut_pending_);
+
+    factory.fail_ = false;
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+    ASSERT_EQ(1, (int)muxer->segments_->size());
+    EXPECT_FALSE(SrsPath().exists(tmp));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A bound exit with a nonempty pending tail hands that tail to the ordinary flow. The first video
+// consumes it through the shared pending flush, which must clear the handoff guard so the established
+// stream that follows is not treated as a startup handoff.
+VOID TEST(HlsStartupFailureTest, FirstVideoConsumesTheTailAndClearsTheGuard)
+{
+    srs_error_t err;
+    const std::string stream = "hls-first-video-tail";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+
+    // 64 frames at 12ms pacing cross the 512KiB byte cap at 0.756s. The 720ms aggregate release
+    // already detached an earlier group, and the crossing frame does not detach the current one, so
+    // the last group remains as the nonempty pending tail.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 64, 12, 0, 8191));
+    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+    EXPECT_TRUE(controller->startup_cut_pending_);
+
+    // The first video DTS is later than the tail, so the merged-first path flushes the tail into the
+    // video segment and consumes the guard with it.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 1400, SrsVideoCodecIdAVC));
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_FALSE(controller->startup_cut_pending_);
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_codec(controller.get(), format.get(), 1500, SrsVideoCodecIdAVC));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    // The detached group is its own audio-only entry; the video entry holds only the pending tail
+    // once, so the guard was not left armed to duplicate or discard it.
+    ASSERT_EQ(2, (int)muxer->segments_->size());
+    SrsHlsSegment *prelude = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(prelude != NULL);
+    std::string prelude_data = hls_startup_read_file(prelude->fullpath());
+    EXPECT_EQ(1, hls_startup_count_pes(prelude_data, 0x101));
+    SrsHlsSegment *merged = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(1));
+    ASSERT_TRUE(merged != NULL);
+    std::string merged_data = hls_startup_read_file(merged->fullpath());
+    EXPECT_EQ(1, hls_startup_count_pes(merged_data, 0x101));
+    hls_startup_expect_merged_segment(merged, SrsTsStreamVideoH264);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+

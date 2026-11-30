@@ -2646,6 +2646,7 @@ srs_error_t SrsHlsController::flush_pending_startup_audio()
     srs_error_t err = srs_success;
 
     if (!tsmc_->audio_) {
+        startup_cut_pending_ = false;
         return err;
     }
 
@@ -2653,6 +2654,7 @@ srs_error_t SrsHlsController::flush_pending_startup_audio()
     // cached to be appended under a codec that changed afterwards, so drop it here.
     if (!tsmc_->audio_->payload_ || tsmc_->audio_->payload_->length() <= 0) {
         srs_freep(tsmc_->audio_);
+        startup_cut_pending_ = false;
         return err;
     }
 
@@ -2670,6 +2672,7 @@ srs_error_t SrsHlsController::flush_pending_startup_audio()
         return cause;
     }
 
+    startup_cut_pending_ = false;
     return err;
 }
 
@@ -2990,8 +2993,10 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
         reset_startup_audio_tracking();
         startup_audio_active_ = false;
         // The pending tail below is still the startup audio. Its first ordinary cut may write into
-        // a new temp after reaping, so keep the scoped discard armed until that cut completes.
-        startup_cut_pending_ = true;
+        // a new temp after reaping, so keep the scoped discard armed until that cut completes. If the
+        // group release also detached the last aggregate there is no tail and nothing to guard.
+        startup_cut_pending_ = tsmc_->audio_ != NULL && tsmc_->audio_->payload_ &&
+                               tsmc_->audio_->payload_->length() > 0;
     }
 
     // First, update the duration of the segment, as we might reap the segment. The duration should
@@ -3193,13 +3198,25 @@ srs_error_t SrsHlsController::reap_segment()
 
     // segment open, flush video first.
     if ((err = muxer_->flush_video(tsmc_)) != srs_success) {
-        return srs_error_wrap(err, "hls: flush video");
+        srs_error_t cause = srs_error_wrap(err, "hls: flush video");
+        // The startup tail has not been written into the new segment yet. If it is armed, the failed
+        // new temp and the retained tail are discarded together, keeping the entry just published.
+        if (startup_cut_pending_) discard_startup_media();
+        return cause;
     }
 
     // segment open, flush the audio.
     // @see: ngx_rtmp_hls_open_fragment
     /* start fragment with audio to make iPhone happy */
-    if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
+    if (startup_cut_pending_) {
+        // This reap may carry the retained startup tail: write_video reaps when its DTS is earlier
+        // than the cached AAC, without going through the first-video pending flush. Let the shared
+        // helper clear the armed guard on success and discard the new temp plus the tail if the tail
+        // PES write actually failed.
+        if ((err = flush_pending_startup_audio()) != srs_success) {
+            return err;
+        }
+    } else if ((err = muxer_->flush_audio(tsmc_)) != srs_success) {
         return srs_error_wrap(err, "hls: flush audio");
     }
 
