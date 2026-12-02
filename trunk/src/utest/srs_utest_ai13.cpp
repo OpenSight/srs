@@ -1730,6 +1730,7 @@ MockHlsController::MockHlsController()
     dispose_count_ = 0;
     on_publish_count_ = 0;
     on_unpublish_count_ = 0;
+    on_external_disconnect_count_ = 0;
     on_publish_external_ = true;
     on_unpublish_external_ = true;
     write_audio_count_ = 0;
@@ -1771,6 +1772,11 @@ srs_error_t MockHlsController::on_unpublish(bool external_publish)
     on_unpublish_count_++;
     on_unpublish_external_ = external_publish;
     return srs_error_copy(on_unpublish_error_);
+}
+
+void MockHlsController::on_external_disconnect()
+{
+    on_external_disconnect_count_++;
 }
 
 srs_error_t MockHlsController::cycle()
@@ -2227,6 +2233,62 @@ VOID TEST(HlsTest, DisposedIdlePublisherResumesOnMedia)
     EXPECT_EQ(1, mock_controller->write_video_count_);
 
     hls->on_unpublish();
+}
+
+// An idle dispose suspends the HLS with enabled false while the source is still published. A true
+// external disconnect must still end the controller's publish epoch, without repeating the media
+// teardown or disposing the muxer again, so no first-frame deadline can fire after the publisher
+// left.
+VOID TEST(HlsTest, ExternalUnpublishWhileSuspendedEndsEpoch)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+    mock_config->hls_dispose_ = 1 * SRS_UTIME_SECONDS;
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    hls->last_update_time_ = 1;
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_TRUE(hls->suspended_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
+    EXPECT_EQ(1, mock_controller->dispose_count_);
+    EXPECT_EQ(0, mock_controller->on_external_disconnect_count_);
+
+    // The publisher disconnects while the HLS is suspended. The epoch ends exactly once and the
+    // internal teardown and dispose are not repeated.
+    hls->on_unpublish();
+    EXPECT_FALSE(hls->suspended_);
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_EQ(1, mock_controller->dispose_count_);
+
+    // Media after a real disconnect does not resume an HLS for this publish.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
+    HELPER_EXPECT_SUCCESS(mock_hls_keyframe(format.get(), video_packet.get()));
+    HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_EQ(0, mock_controller->write_video_count_);
+
+    // The hub's final dispose does not report the external disconnect again.
+    hls->dispose();
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(2, mock_controller->dispose_count_);
 }
 
 // HLS turned off by an unpublish, by an error under hls_on_error ignore, or by

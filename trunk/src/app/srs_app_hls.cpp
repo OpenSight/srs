@@ -25,6 +25,7 @@ using namespace std;
 #include <srs_app_utility.hpp>
 #include <srs_core_autofree.hpp>
 #include <srs_kernel_codec.hpp>
+#include <srs_kernel_buffer.hpp>
 #include <srs_kernel_error.hpp>
 #include <srs_kernel_file.hpp>
 #include <srs_kernel_mp4.hpp>
@@ -1549,7 +1550,7 @@ srs_error_t SrsHlsMuxer::initialize()
     return srs_success;
 }
 
-srs_error_t SrsHlsMuxer::on_publish(ISrsRequest *req)
+srs_error_t SrsHlsMuxer::on_publish(ISrsRequest *req, bool external_publish)
 {
     srs_error_t err = srs_success;
 
@@ -1564,7 +1565,12 @@ srs_error_t SrsHlsMuxer::on_publish(ISrsRequest *req)
     video_written_in_publish_ = false;
     written_audio_start_ms_ = -1;
     written_audio_end_ms_ = -1;
-    published_in_publish_ = false;
+    // A reload or resume restarts the muxer for the same publisher. It must not forget that this
+    // publish already listed a first segment, or a later sequence header would arm protection
+    // retroactively against an entry that was already published.
+    if (external_publish) {
+        published_in_publish_ = false;
+    }
 
     if ((err = async_->start()) != srs_success) {
         return srs_error_wrap(err, "async start");
@@ -2653,7 +2659,10 @@ static bool srs_hls_startup_avc_config_usable(const std::vector<char> &extra)
         if (len <= 0 || pos + len > nn) {
             return false;
         }
-        // The NAL unit header of an SPS has type 7.
+        // The NAL unit header of an SPS has type 7 and must not set forbidden_zero_bit.
+        if ((p[pos] & 0x80) != 0) {
+            return false;
+        }
         if ((p[pos] & 0x1f) == 7) {
             has_sps = true;
         }
@@ -2673,7 +2682,10 @@ static bool srs_hls_startup_avc_config_usable(const std::vector<char> &extra)
         if (len <= 0 || pos + len > nn) {
             return false;
         }
-        // The NAL unit header of a PPS has type 8.
+        // The NAL unit header of a PPS has type 8 and must not set forbidden_zero_bit.
+        if ((p[pos] & 0x80) != 0) {
+            return false;
+        }
         if ((p[pos] & 0x1f) == 8) {
             has_pps = true;
         }
@@ -2718,7 +2730,12 @@ static bool srs_hls_startup_hevc_config_usable(const std::vector<char> &extra)
             }
             size_t len = ((size_t)p[pos] << 8) | (size_t)p[pos + 1];
             pos += 2;
-            if (len <= 0 || pos + len > nn) {
+            if (len < 2 || pos + len > nn) {
+                return false;
+            }
+            // The two-byte HEVC NAL header must clear forbidden_zero_bit and carry a non-zero
+            // nuh_temporal_id_plus1, as every parameter-set NAL unit does.
+            if ((p[pos] & 0x80) != 0 || (p[pos + 1] & 0x07) == 0) {
                 return false;
             }
             if (nalu_type == 32) {
@@ -2792,6 +2809,14 @@ void SrsHlsController::arm_startup_video()
     startup_video_timed_out_ = false;
     startup_video_written_ = false;
 
+    // The pending aggregate may have been cached under the ordinary, unprotected policy before this
+    // header confirmed video. A non-AAC aggregate cannot join the retained AAC window; drop it and
+    // the codec it applied, so no old audio codec is mixed into the first video segment's PMT.
+    if (tsmc_ && tsmc_->audio_ && muxer_->latest_acodec() != SrsAudioCodecIdAAC) {
+        srs_freep(tsmc_->audio_);
+        muxer_->set_latest_acodec(startup_audio_.empty() ? SrsAudioCodecIdDisabled : SrsAudioCodecIdAAC);
+    }
+
     // Audio written into the current unlisted segment before the config header must never become a
     // pure-audio first entry. Drop that temp and reopen, keeping published history untouched.
     if (muxer_->discard_unlisted_audio()) {
@@ -2802,6 +2827,40 @@ void SrsHlsController::arm_startup_video()
     startup_audio_active_ = true;
     startup_cut_pending_ = false;
     recompute_startup_audio_tracking();
+
+    // The retained audio was collected under the old unprotected policy until now. Apply this
+    // publish's protection bound immediately, so an idle stream cannot leave an over-bound buffer.
+    evict_startup_audio();
+}
+
+// A minimal AVC slice header check for the IDR the protection is waiting for. The first two ue(v)
+// fields are first_mb_in_slice and slice_type; an unreadable or out-of-range slice_type means the
+// packet cannot decode the keyframe, even when its NAL type and length are plausible. This is not
+// a slice decoder and does not validate the rest of the header.
+static bool srs_hls_startup_avc_slice_usable(const SrsNaluSample *sample)
+{
+    if (!sample->bytes_ || sample->size_ <= 1) {
+        return false;
+    }
+
+    SrsBuffer stream(sample->bytes_, sample->size_);
+    stream.skip(1);
+
+    SrsBitBuffer bits(&stream);
+    int32_t first_mb_in_slice = 0, slice_type = 0;
+    srs_error_t err = srs_avc_nalu_read_uev(&bits, first_mb_in_slice);
+    if (err != srs_success) {
+        srs_freep(err);
+        return false;
+    }
+    err = srs_avc_nalu_read_uev(&bits, slice_type);
+    if (err != srs_success) {
+        srs_freep(err);
+        return false;
+    }
+
+    // H.264 Table 7-6 defines slice_type 0..9; anything else is not a valid slice.
+    return slice_type >= 0 && slice_type <= 9;
 }
 
 bool SrsHlsController::is_startup_video_frame(SrsParsedVideoPacket *frame, SrsFormat *format)
@@ -2841,7 +2900,8 @@ bool SrsHlsController::is_startup_video_frame(SrsParsedVideoPacket *frame, SrsFo
     // Look at the actual NAL payload instead of the parsed has_idr_ flag: a lone FLV keyframe flag,
     // a config-only packet, or an HEVC frame whose last NALU is not an IRAP must not count. The
     // HEVC flag in SrsParsedVideoPacket is overwritten by each NALU, so it is not reliable here.
-    // A NAL unit needs its one-byte header plus a real slice header; a one-byte "0x65" payload is
+    // The IDR/IRAP header must also be structurally usable: forbidden_zero_bit clear, a real slice
+    // header for AVC, and a non-zero nuh_temporal_id_plus1 for HEVC. A one-byte "0x65" payload is
     // only a type bit, not decodable media.
     for (int i = 0; i < nn; i++) {
         SrsNaluSample *sample = &frame->samples_[i];
@@ -2850,17 +2910,30 @@ bool SrsHlsController::is_startup_video_frame(SrsParsedVideoPacket *frame, SrsFo
         }
 
         uint8_t first = (uint8_t)sample->bytes_[0];
+        if (first & 0x80) {
+            continue;
+        }
+
         if (vcodec == SrsVideoCodecIdAVC) {
-            if (SrsAvcNaluTypeParse(first) == SrsAvcNaluTypeIDR) {
+            if (SrsAvcNaluTypeParse(first) != SrsAvcNaluTypeIDR) {
+                continue;
+            }
+            if (srs_hls_startup_avc_slice_usable(sample)) {
                 return true;
             }
             continue;
         }
 
         SrsHevcNaluType nalu_type = SrsHevcNaluTypeParse(first);
-        if (nalu_type >= SrsHevcNaluType_CODED_SLICE_BLA && nalu_type <= SrsHevcNaluType_CODED_SLICE_CRA) {
-            return true;
+        if (nalu_type < SrsHevcNaluType_CODED_SLICE_BLA || nalu_type > SrsHevcNaluType_CODED_SLICE_CRA) {
+            continue;
         }
+        // The two-byte HEVC NAL header carries forbidden_zero_bit and then nuh_temporal_id_plus1
+        // in the low three bits of the second byte, which must not be zero.
+        if ((sample->bytes_[1] & 0x07) == 0) {
+            continue;
+        }
+        return true;
     }
 
     return false;
@@ -3265,7 +3338,7 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req, bool external_publish
         reset_startup_video();
     }
 
-    if ((err = muxer_->on_publish(req)) != srs_success) {
+    if ((err = muxer_->on_publish(req, external_publish)) != srs_success) {
         return srs_error_wrap(err, "muxer publish");
     }
 
@@ -3298,6 +3371,14 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req, bool external_publish
         // The timer and the publisher run in different coroutines with different context ids. Use
         // the publisher's own id in every alarm of this publish.
         startup_publish_cid_ = _srs_context->get_id().c_str();
+    } else if (startup_video_written_ && startup_video_timeout_ > 0 && !muxer_->has_published_segment()) {
+        // The wait was previously satisfied only by media in a private temp that this internal
+        // restart discarded: the publish still has no listed first segment. Resume the same
+        // expectation, so audio after the restart cannot become the first listed entry before a
+        // decodable video. A publish that already listed a segment never arms retroactively.
+        startup_video_protect_ = true;
+        startup_video_written_ = false;
+        srs_trace("hls: startup video protection resumed after internal restart, url=%s", startup_stream_url_.c_str());
     }
 
     // This config item is used in SrsHls, we just log its value here.
@@ -3373,6 +3454,15 @@ srs_error_t SrsHlsController::on_unpublish(bool external_publish)
     }
 
     return err;
+}
+
+void SrsHlsController::on_external_disconnect()
+{
+    // An idle dispose already ran the internal unpublish and closed the temp, so there is no media
+    // teardown or muxer dispose left. The external disconnect still owns this publish's epoch: end
+    // it, so the periodic cycle cannot later report a first-frame timeout for a publisher that left.
+    reset_startup_audio();
+    reset_startup_video();
 }
 
 // LCOV_EXCL_START
@@ -4004,6 +4094,11 @@ srs_error_t SrsHlsMp4Controller::on_unpublish(bool external_publish)
     return err;
 }
 
+void SrsHlsMp4Controller::on_external_disconnect()
+{
+    // fMP4 has no startup video epoch or deadline to release.
+}
+
 srs_error_t SrsHlsMp4Controller::write_audio(SrsMediaPacket *shared_audio, SrsFormat *format)
 {
     srs_error_t err = srs_success;
@@ -4371,13 +4466,21 @@ void SrsHls::unpublish_controller(bool external_publish)
     suspended_ = false;
 
     // support multiple unpublish.
+    if (unpublishing_)
+        return;
+
+    // An idle dispose suspends the HLS and sets enabled_ false, but this publisher and its
+    // controller still own the publish epoch. A true external disconnect must end that epoch even
+    // now, without repeating the teardown the idle dispose already did or disposing the muxer
+    // again. An internal unpublish keeps the epoch as before.
     if (!enabled_) {
+        if (external_publish && controller_) {
+            controller_->on_external_disconnect();
+        }
         return;
     }
 
     // During unpublishing, there maybe callback that switch to other coroutines.
-    if (unpublishing_)
-        return;
     unpublishing_ = true;
 
     if ((err = controller_->on_unpublish(external_publish)) != srs_success) {

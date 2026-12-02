@@ -243,7 +243,7 @@ public:
     virtual bool discard_unlisted_audio() = 0;
 
 public:
-    virtual srs_error_t on_publish(ISrsRequest *req) = 0;
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true) = 0;
     virtual srs_error_t on_unpublish() = 0;
     virtual srs_error_t update_config(ISrsRequest *r, std::string entry_prefix,
                                       std::string path, std::string m3u8_file, std::string ts_file,
@@ -394,8 +394,9 @@ public:
 public:
     // Initialize the hls muxer.
     virtual srs_error_t initialize();
-    // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req);
+    // When publish or unpublish stream. An internal publish is a reload or resume of the same
+    // publisher, so it keeps the publish's listed-segment history.
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
     virtual srs_error_t on_unpublish();
     // When publish, update the config for muxer.
     virtual srs_error_t update_config(ISrsRequest *r, std::string entry_prefix,
@@ -679,6 +680,9 @@ public:
     // reload or a resume after an idle dispose of the same publisher, so it keeps that epoch.
     virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true) = 0;
     virtual srs_error_t on_unpublish(bool external_publish = true) = 0;
+    // As an idle dispose may have suspended the HLS and left enabled false, a true external
+    // disconnect still ends this publisher's epoch without repeating media teardown or dispose.
+    virtual void on_external_disconnect() = 0;
 
 public:
     // Regular periodic handling, for deadlines that must fire even without new media.
@@ -795,6 +799,8 @@ public:
     // When publish or unpublish stream.
     virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
     virtual srs_error_t on_unpublish(bool external_publish = true);
+    // End the epoch of an external disconnect after an idle dispose suspended the HLS.
+    virtual void on_external_disconnect();
     // When get sequence header,
     // must write a #EXT-X-DISCONTINUITY to m3u8.
     // @see: hls-m3u8-draft-pantos-http-live-streaming-12.txt
@@ -918,6 +924,8 @@ public:
     // When publish or unpublish stream.
     virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
     virtual srs_error_t on_unpublish(bool external_publish = true);
+    // fMP4 has no startup video deadline or publish epoch to release.
+    virtual void on_external_disconnect();
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format);
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format);
 

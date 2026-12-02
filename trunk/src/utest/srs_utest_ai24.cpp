@@ -743,7 +743,7 @@ public:
     virtual bool has_written_video() { return false; }
     virtual bool is_segment_open() { return true; }
     virtual bool discard_unlisted_audio() { return false; }
-    virtual srs_error_t on_publish(ISrsRequest *req) { return srs_success; }
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true) { return srs_success; }
     virtual srs_error_t on_unpublish() { return srs_success; }
     virtual srs_error_t update_config(ISrsRequest *r, std::string entry_prefix,
                                       std::string path, std::string m3u8_file, std::string ts_file,
@@ -2608,9 +2608,10 @@ static srs_error_t hls_startup_write_video_codec(SrsHlsController *controller, S
     format->video_->has_aud_ = true;
 
     char *video_payload = new char[5];
-    // 0x65 is an AVC IDR; 0x26 is an HEVC IDR_W_RADL.
+    // 0x65 is an AVC IDR; 0x26 is an HEVC IDR_W_RADL. The HEVC second header byte 0x01 keeps
+    // forbidden_zero_bit clear and nuh_temporal_id_plus1 one; 0x88 would set the temporal id to zero.
     video_payload[0] = codec == SrsVideoCodecIdHEVC ? 0x26 : 0x65;
-    video_payload[1] = 0x88;
+    video_payload[1] = codec == SrsVideoCodecIdHEVC ? 0x01 : 0x88;
     video_payload[2] = 0x84;
     video_payload[3] = 0x00;
     video_payload[4] = 0x21;
@@ -5456,7 +5457,9 @@ static srs_error_t hls_startup_write_video_nalus(SrsHlsController *controller, S
         char *sample = payload + i * sample_size;
         sample[0] = (char)nalus[i];
         for (int j = 1; j < sample_size; j++) {
-            sample[j] = (char)(j % 2 == 0 ? 0x84 : 0x88);
+            // The HEVC NAL header's second byte must keep nuh_temporal_id_plus1 non-zero; the AVC
+            // filler is a valid first_mb_in_slice=0, slice_type=7 slice header.
+            sample[j] = (char)(codec == SrsVideoCodecIdHEVC && j == 1 ? 0x01 : (j % 2 == 0 ? 0x84 : 0x88));
         }
     }
 
@@ -5476,9 +5479,49 @@ static srs_error_t hls_startup_write_video_nalus(SrsHlsController *controller, S
     return controller->write_video(video_packet.get(), format);
 }
 
-// Audio config packets also come through on_sequence_header. SrsFormat keeps the last video parse
-// on the same object, so an audio packet must not arm through a stale video sequence header left
-// by an earlier video packet.
+// Write one video media packet whose samples are complete NAL byte strings, so a test can carry a
+// malformed header or slice without the filler used by hls_startup_write_video_nalus.
+static srs_error_t hls_startup_write_video_samples(SrsHlsController *controller, SrsFormat *format, int timestamp_ms,
+                                                   SrsVideoCodecId codec, SrsVideoAvcFrameType frame_type,
+                                                   SrsVideoAvcFrameTrait packet_type,
+                                                   const std::vector<std::string> &samples)
+{
+    srs_error_t err = srs_success;
+
+    srs_freep(format->video_);
+    srs_freep(format->vcodec_);
+    format->vcodec_ = new SrsVideoCodecConfig();
+    format->vcodec_->id_ = codec;
+    format->video_ = new SrsParsedVideoPacket();
+    if ((err = format->video_->initialize(format->vcodec_)) != srs_success) {
+        return srs_error_wrap(err, "init video");
+    }
+    format->video_->frame_type_ = frame_type;
+    format->video_->avc_packet_type_ = packet_type;
+
+    int total = 0;
+    for (size_t i = 0; i < samples.size(); i++) {
+        total += (int)samples[i].size();
+    }
+    char *payload = total > 0 ? new char[total] : NULL;
+    int offset = 0;
+    for (size_t i = 0; i < samples.size(); i++) {
+        memcpy(payload + offset, samples[i].data(), samples[i].size());
+        format->video_->samples_[i].bytes_ = payload + offset;
+        format->video_->samples_[i].size_ = (int)samples[i].size();
+        offset += (int)samples[i].size();
+    }
+
+    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
+    video_packet->timestamp_ = timestamp_ms;
+    video_packet->message_type_ = SrsFrameTypeVideo;
+    if (payload) {
+        video_packet->wrap(payload, total);
+    }
+
+    format->video_->nb_samples_ = (int)samples.size();
+    return controller->write_video(video_packet.get(), format);
+}
 VOID TEST(HlsStartupVideoTest, AudioSequenceHeaderDoesNotArmProtection)
 {
     srs_error_t err;
@@ -5590,6 +5633,78 @@ VOID TEST(HlsStartupVideoTest, VideoConfigHeaderArmsAndWaitsForRealIdr)
     std::string data = hls_startup_read_file(seg->fullpath());
     EXPECT_EQ(0, (int)hls_startup_first_pes_dts(data, 0x101));
     EXPECT_EQ(900 * 90, (int)hls_startup_first_pes_dts(data, 0x100));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A malformed NAL header or slice header must not end the wait: the TS writer would otherwise list
+// a segment whose "keyframe" cannot decode. AVCC length and NAL type alone are not enough.
+VOID TEST(HlsStartupVideoTest, MalformedNalHeadersKeepProtectionArmed)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-malformed-nal";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+
+    // An IDR whose forbidden_zero_bit is set is not a valid NAL unit header.
+    const uint8_t forbidden_idr[] = {0xe5};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 100, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, forbidden_idr, 1));
+    EXPECT_TRUE(controller->startup_video_protect_);
+
+    // Real avcC, a valid AVCC packet length and an IDR type byte are not enough: 65 00 00 00 80
+    // has no readable first_mb_in_slice/slice_type. FFmpeg reports "slice type 32 too large".
+    std::vector<std::string> invalid_slice(1, std::string("\x65\x00\x00\x00\x80", 5));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_samples(controller.get(), format.get(), 200, SrsVideoCodecIdAVC,
+                                                          SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, invalid_slice));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    EXPECT_FALSE(muxer->has_written_video());
+
+    // A readable but out-of-range slice_type (10) is not an H.264 slice type.
+    std::vector<std::string> bad_slice_type(1, std::string("\x65\x8b\x84\x88\x84", 5));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_samples(controller.get(), format.get(), 300, SrsVideoCodecIdAVC,
+                                                          SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, bad_slice_type));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+
+    // The HEVC check is the two-byte NAL header: forbidden_zero_bit clear and a non-zero
+    // nuh_temporal_id_plus1. A changed config discards the wait data but keeps the wait armed.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdHEVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+
+    std::vector<std::string> hevc_zero_tid(1, std::string("\x26\x88\x84\x88\x84", 5));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_samples(controller.get(), format.get(), 400, SrsVideoCodecIdHEVC,
+                                                          SrsVideoAvcFrameTypeKeyFrame, SrsVideoHEVCFrameTraitPacketTypeCodedFrames, hevc_zero_tid));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+
+    std::vector<std::string> hevc_forbidden(1, std::string("\xa6\x01\x84\x88\x84", 5));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_samples(controller.get(), format.get(), 500, SrsVideoCodecIdHEVC,
+                                                          SrsVideoAvcFrameTypeKeyFrame, SrsVideoHEVCFrameTraitPacketTypeCodedFrames, hevc_forbidden));
+    EXPECT_TRUE(controller->startup_video_protect_);
+
+    // A valid two-byte HEVC header ends the wait.
+    std::vector<std::string> hevc_irap(1, std::string("\x26\x01\x84\x88\x84", 5));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_samples(controller.get(), format.get(), 600, SrsVideoCodecIdHEVC,
+                                                          SrsVideoAvcFrameTypeKeyFrame, SrsVideoHEVCFrameTraitPacketTypeCodedFrames, hevc_irap));
+    EXPECT_FALSE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->startup_video_written_);
 
     controller->dispose();
     hls_startup_cleanup(stream);
@@ -6383,6 +6498,207 @@ VOID TEST(HlsStartupVideoTest, InternalPublishKeepsPinnedEpoch)
     EXPECT_FALSE(controller->startup_video_protect_);
     EXPECT_FALSE(controller->startup_video_timeout_logged_);
     EXPECT_NE(pinned_start, controller->startup_publish_start_);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// An audio-only first segment listed earlier in this external publish stays listed across an
+// internal restart. The muxer must not forget it, or a later video config header would arm
+// protection retroactively against an entry that is already published.
+VOID TEST(HlsStartupVideoTest, InternalRestartKeepsListedFirstSegment)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-listed-restart";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+
+    // Audio only, beyond the legacy startup retention, so the internal unpublish publishes the
+    // audio-only first entry.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish(false));
+    ASSERT_TRUE(muxer->has_published_segment());
+
+    // The reload/resume of the same publisher keeps that history.
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
+    EXPECT_TRUE(muxer->has_published_segment());
+
+    // A video config header after the restart must not arm retroactively: the first listed entry
+    // already exists and is not a video entry.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_FALSE(controller->startup_video_protect_);
+
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish(false));
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A first IDR written only into a zero-duration private temp is not a listed segment. When an idle
+// dispose discards that temp, the resume must re-arm the expectation so post-resume audio cannot
+// become the first listed entry before a decodable video.
+VOID TEST(HlsStartupVideoTest, ResumeAfterDiscardedVideoTempRearmsProtection)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-resume-rearm";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+
+    // One IDR alone makes a zero-duration temp, which the internal unpublish drops unlisted.
+    const uint8_t idr[] = {0x65};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 0, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    ASSERT_FALSE(controller->startup_video_protect_);
+    ASSERT_TRUE(controller->startup_video_written_);
+    ASSERT_FALSE(muxer->has_published_segment());
+
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish(false));
+    ASSERT_FALSE(muxer->has_published_segment());
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
+    EXPECT_FALSE(muxer->has_published_segment());
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_FALSE(controller->startup_video_written_);
+
+    // Audio after the restart is retained, not written into the first listed entry.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 1000, 10));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->startup_audio_active_);
+    EXPECT_FALSE(muxer->current_written_);
+
+    // The first decodable video then starts the only listed entry, with video and PCR.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 3400, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    EXPECT_FALSE(controller->startup_video_protect_);
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    ASSERT_EQ(1, (int)muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    EXPECT_TRUE(hls_startup_has_pcr(hls_startup_read_file(seg->fullpath()), 0x100));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// Arming the protection switches from the old unprotected retention policy to this publish's
+// configured bound. Already retained AAC over the smaller bound must be evicted immediately, even
+// when no new packet arrives to drive eviction.
+VOID TEST(HlsStartupVideoTest, ArmingEvictsOldPolicyCache)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-arm-evict";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    mock_config.hls_startup_audio_max_duration_ = 500 * SRS_UTIME_MILLISECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // 1.5s stays inside the legacy 2s retention, but is over this publish's 500ms bound.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 66, 23, 0, 10));
+    ASSERT_FALSE(controller->startup_audio_.empty());
+    ASSERT_GT(controller->startup_audio_max_dts_ - controller->startup_audio_min_dts_, 500 * 90);
+
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+
+    // The arm applied the 500ms media bound immediately, without waiting for another AAC frame.
+    EXPECT_LE(controller->startup_audio_max_dts_ - controller->startup_audio_min_dts_, 500 * 90);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// The pending aggregate cached before the video config header may be non-AAC, from the ordinary
+// audio path. Arming must drop it and its codec, so the first video segment cannot inherit it.
+VOID TEST(HlsStartupVideoTest, ArmingDropsPendingNonAacAggregate)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-arm-pending-mp3";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_mp3(format.get()));
+    // A short pure-audio run stays as the pending aggregate under 720ms.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 3, 23, 0, 10));
+    ASSERT_TRUE(controller->tsmc_->audio_ != NULL);
+    ASSERT_EQ(SrsAudioCodecIdMP3, muxer->latest_acodec());
+
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    EXPECT_NE(SrsAudioCodecIdMP3, muxer->latest_acodec());
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A true external disconnect ends a publish that an idle dispose suspended. The periodic cycle must
+// not report a first-frame timeout for the publisher that already left.
+VOID TEST(HlsStartupVideoTest, ExternalDisconnectEndsSuspendedEpoch)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-disconnect";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+
+    controller->startup_publish_start_ = srs_time_monotonic() - 11 * SRS_UTIME_SECONDS;
+    controller->on_external_disconnect();
+    HELPER_EXPECT_SUCCESS(controller->cycle());
+
+    EXPECT_FALSE(controller->startup_video_protect_);
+    EXPECT_FALSE(controller->startup_video_timeout_logged_);
+    EXPECT_FALSE(controller->startup_video_timed_out_);
+    EXPECT_EQ(0, controller->startup_publish_start_);
 
     controller->dispose();
     hls_startup_cleanup(stream);

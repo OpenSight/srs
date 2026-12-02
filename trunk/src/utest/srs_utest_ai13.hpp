@@ -152,6 +152,9 @@ public:
     int dispose_count_;
     int on_publish_count_;
     int on_unpublish_count_;
+    // An external disconnect while the HLS was suspended by an idle dispose ends the epoch without
+    // another media teardown.
+    int on_external_disconnect_count_;
     // Whether the last controller publish or unpublish came from the publisher itself rather than
     // from an HLS-internal reload or dispose/resume.
     bool on_publish_external_;
@@ -171,6 +174,7 @@ public:
     virtual void dispose();
     virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
     virtual srs_error_t on_unpublish(bool external_publish = true);
+    virtual void on_external_disconnect();
     virtual srs_error_t cycle();
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format);
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format);
