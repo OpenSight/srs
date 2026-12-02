@@ -155,6 +155,9 @@ public:
     // An external disconnect while the HLS was suspended by an idle dispose ends the epoch without
     // another media teardown.
     int on_external_disconnect_count_;
+    // When set, an internal on_unpublish reenters the HLS external unpublish once, modeling a
+    // publisher disconnect that interleaves while the internal teardown yields in the worker.
+    SrsHls *reenter_unpublish_hls_;
     // Whether the last controller publish or unpublish came from the publisher itself rather than
     // from an HLS-internal reload or dispose/resume.
     bool on_publish_external_;

@@ -1731,6 +1731,7 @@ MockHlsController::MockHlsController()
     on_publish_count_ = 0;
     on_unpublish_count_ = 0;
     on_external_disconnect_count_ = 0;
+    reenter_unpublish_hls_ = NULL;
     on_publish_external_ = true;
     on_unpublish_external_ = true;
     write_audio_count_ = 0;
@@ -1771,6 +1772,16 @@ srs_error_t MockHlsController::on_unpublish(bool external_publish)
 {
     on_unpublish_count_++;
     on_unpublish_external_ = external_publish;
+
+    // Model the publisher disconnecting while this internal teardown is in progress. The real
+    // controller yields here in the async worker stop/join, so the external event runs on the
+    // stream's coroutine before the internal teardown returns.
+    if (!external_publish && reenter_unpublish_hls_) {
+        SrsHls *hls = reenter_unpublish_hls_;
+        reenter_unpublish_hls_ = NULL;
+        hls->on_unpublish();
+    }
+
     return srs_error_copy(on_unpublish_error_);
 }
 
@@ -2287,6 +2298,70 @@ VOID TEST(HlsTest, ExternalUnpublishWhileSuspendedEndsEpoch)
 
     // The hub's final dispose does not report the external disconnect again.
     hls->dispose();
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(2, mock_controller->dispose_count_);
+}
+
+// The external disconnect can arrive while the idle dispose is already inside the internal
+// on_unpublish(false), which yields in the muxer's async worker stop/join. The in-flight teardown
+// must release the epoch once after it returns, and the outer cycle must not mark the departed
+// publisher suspended for a resume.
+VOID TEST(HlsTest, ExternalUnpublishDuringInternalTeardownEndsEpoch)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+    mock_config->hls_dispose_ = 1 * SRS_UTIME_SECONDS;
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    hls->last_update_time_ = 1;
+
+    // The publisher disconnects from inside the internal teardown.
+    mock_controller->reenter_unpublish_hls_ = hls.get();
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+
+    // The external event did not start a second teardown, and the in-flight one released the
+    // epoch exactly once after its worker stopped.
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_FALSE(hls->suspended_);
+    EXPECT_TRUE(hls->external_disconnect_);
+    EXPECT_FALSE(hls->external_disconnect_pending_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
+    EXPECT_EQ(1, mock_controller->dispose_count_);
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+
+    // A later external event is the same disconnect, not another epoch to clear.
+    hls->on_unpublish();
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_EQ(1, mock_controller->dispose_count_);
+    EXPECT_FALSE(hls->suspended_);
+
+    // Media after the disconnect does not resume the HLS for this publish.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
+    HELPER_EXPECT_SUCCESS(mock_hls_keyframe(format.get(), video_packet.get()));
+    HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_EQ(0, mock_controller->write_video_count_);
+
+    // The hub's final dispose neither re-suspends nor reports the disconnect again.
+    hls->dispose();
+    EXPECT_FALSE(hls->suspended_);
     EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
     EXPECT_EQ(2, mock_controller->dispose_count_);
 }

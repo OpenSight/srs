@@ -981,6 +981,13 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // Whether the HLS is suspended: hls_dispose disposed it while the stream
     // is still published, so the next media resumes it.
     bool suspended_;
+    // Whether this publisher left with a true external disconnect. It may interleave with the
+    // internal idle dispose while on_unpublish(false) yields in the async worker stop/join, so the
+    // cycle must not suspend the HLS for a publisher that is gone.
+    bool external_disconnect_;
+    // Whether the controller epoch of that disconnect still needs to be released by the in-flight
+    // internal teardown. It is cleared exactly once, by that teardown or by a later external call.
+    bool external_disconnect_pending_;
     // Whether requires HLS to do reload asynchronously.
     bool async_reload_;
     bool reloading_;

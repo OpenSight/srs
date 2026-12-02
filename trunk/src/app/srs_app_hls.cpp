@@ -2233,6 +2233,10 @@ srs_error_t SrsHlsMuxer::do_segment_close(bool keep_short)
         return srs_error_wrap(err, "hls: do segment close");
     }
 
+    // do_segment_close2 appends a finalized segment and clears current_; a dropped segment stays
+    // current_ until segment_close frees it.
+    bool appended = (current_ == NULL);
+
     // shrink the segments.
     segments_->shrink(hls_window_);
 
@@ -2245,6 +2249,12 @@ srs_error_t SrsHlsMuxer::do_segment_close(bool keep_short)
     // check ret of refresh m3u8
     if (err != srs_success) {
         return srs_error_wrap(err, "hls: refresh m3u8");
+    }
+
+    // The entry is listed only after the playlist write succeeded. A failed refresh leaves a
+    // segment that was never listed, so an internal restart must not treat it as published history.
+    if (appended) {
+        published_in_publish_ = true;
     }
 
     return err;
@@ -2311,7 +2321,6 @@ srs_error_t SrsHlsMuxer::do_segment_close2(bool keep_short)
         // Remember the track set of the last published entry, so the first video-bearing segment after an audio-only
         // entry is marked as a track change even when a normal reap opened it empty.
         last_segment_audio_only_ = current_->tscw_ && current_->tscw_->vcodec() == SrsVideoCodecIdDisabled;
-        published_in_publish_ = true;
 
         // close the muxer of finished segment.
         srs_freep(current_->tscw_);
@@ -3793,8 +3802,17 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
     // only carry the FLV keyframe flag, a config header or no media payload are dropped, so the first
     // listed segment of this publish starts with decodable video and a correct PMT/PCR.
     bool startup_waiting = startup_video_protect_ && !startup_video_written_;
-    if (startup_waiting && !is_startup_video_frame(frame, format)) {
-        return err;
+    if (startup_waiting) {
+        // The first frame must be written with the decoder configuration this wait approved. A
+        // malformed replacement sequence header can update the live SrsFormat without passing
+        // on_sequence_header's usable check, so a correctly tagged keyframe must not unlock the
+        // gate and write an invalid config. A later usable, matching config ends the wait normally.
+        if (!is_usable_video_config(format) || video_config_identity(format) != startup_video_config_) {
+            return err;
+        }
+        if (!is_startup_video_frame(frame, format)) {
+            return err;
+        }
     }
     if (startup_waiting) {
         // A failed earlier first-video write may have discarded and closed the temp segment while
@@ -4216,6 +4234,8 @@ SrsHls::SrsHls()
     disposable_ = false;
     unpublishing_ = false;
     suspended_ = false;
+    external_disconnect_ = false;
+    external_disconnect_pending_ = false;
     async_reload_ = reloading_ = false;
     last_update_time_ = 0;
 
@@ -4355,8 +4375,10 @@ srs_error_t SrsHls::cycle()
     bool publishing = enabled_;
     dispose();
 
-    // An idle publisher is still published, so suspend HLS for its next media to resume it.
-    suspended_ = publishing;
+    // An idle publisher is still published, so suspend HLS for its next media to resume it. A true
+    // external disconnect may have interleaved with the internal dispose above; that publisher is
+    // gone and must not be suspended for a resume that can never happen.
+    suspended_ = publishing && !external_disconnect_;
 
     return err;
 }
@@ -4434,6 +4456,14 @@ srs_error_t SrsHls::publish_controller(bool external_publish)
         return err;
     }
 
+    // A true external publish starts a new epoch. An internal reload or resume keeps the state of
+    // the same publisher. Do this only after the duplicate-publish check, so a publish that cannot
+    // start cannot forget a disconnect still owned by an in-flight teardown.
+    if (external_publish) {
+        external_disconnect_ = false;
+        external_disconnect_pending_ = false;
+    }
+
     if (!config_->get_hls_enabled(req_->vhost_)) {
         return err;
     }
@@ -4465,6 +4495,15 @@ void SrsHls::unpublish_controller(bool external_publish)
     // The stream is unpublished, so no media resumes a suspended HLS.
     suspended_ = false;
 
+    // A true external disconnect can arrive while the internal idle dispose is yielding inside
+    // on_unpublish(false), in the async worker stop/join. Record it before returning: the in-flight
+    // teardown owns the controller and releases the epoch once it has stopped and joined, so this
+    // caller must not stop the worker again or wait for the shared source.
+    if (external_publish && !external_disconnect_) {
+        external_disconnect_ = true;
+        external_disconnect_pending_ = true;
+    }
+
     // support multiple unpublish.
     if (unpublishing_)
         return;
@@ -4474,7 +4513,8 @@ void SrsHls::unpublish_controller(bool external_publish)
     // now, without repeating the teardown the idle dispose already did or disposing the muxer
     // again. An internal unpublish keeps the epoch as before.
     if (!enabled_) {
-        if (external_publish && controller_) {
+        if (external_disconnect_pending_ && controller_) {
+            external_disconnect_pending_ = false;
             controller_->on_external_disconnect();
         }
         return;
@@ -4490,6 +4530,16 @@ void SrsHls::unpublish_controller(bool external_publish)
 
     enabled_ = false;
     unpublishing_ = false;
+
+    // This teardown was internal, but a true external disconnect was captured while it yielded and
+    // could not release the epoch itself. The worker is stopped and joined now, so release the
+    // epoch exactly once here. An external teardown already released it through on_unpublish(true).
+    if (external_disconnect_pending_ && controller_) {
+        external_disconnect_pending_ = false;
+        if (!external_publish) {
+            controller_->on_external_disconnect();
+        }
+    }
 }
 
 srs_error_t SrsHls::on_audio(SrsMediaPacket *shared_audio, SrsFormat *format)

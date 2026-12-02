@@ -5441,10 +5441,18 @@ static srs_error_t hls_startup_write_video_nalus(SrsHlsController *controller, S
 {
     srs_error_t err = srs_success;
 
+    // Keep the decoder configuration a preceding sequence header established, as the real parser
+    // does for media frames. A test that switches codec replaces it.
+    std::vector<char> extra;
+    if (format->vcodec_ && format->vcodec_->id_ == codec) {
+        extra = format->vcodec_->avc_extra_data_;
+    }
+
     srs_freep(format->video_);
     srs_freep(format->vcodec_);
     format->vcodec_ = new SrsVideoCodecConfig();
     format->vcodec_->id_ = codec;
+    format->vcodec_->avc_extra_data_ = extra;
     format->video_ = new SrsParsedVideoPacket();
     if ((err = format->video_->initialize(format->vcodec_)) != srs_success) {
         return srs_error_wrap(err, "init video");
@@ -5488,10 +5496,18 @@ static srs_error_t hls_startup_write_video_samples(SrsHlsController *controller,
 {
     srs_error_t err = srs_success;
 
+    // Keep the decoder configuration a preceding sequence header established, as the real parser
+    // does for media frames. A test that switches codec replaces it.
+    std::vector<char> extra;
+    if (format->vcodec_ && format->vcodec_->id_ == codec) {
+        extra = format->vcodec_->avc_extra_data_;
+    }
+
     srs_freep(format->video_);
     srs_freep(format->vcodec_);
     format->vcodec_ = new SrsVideoCodecConfig();
     format->vcodec_->id_ = codec;
+    format->vcodec_->avc_extra_data_ = extra;
     format->video_ = new SrsParsedVideoPacket();
     if ((err = format->video_->initialize(format->vcodec_)) != srs_success) {
         return srs_error_wrap(err, "init video");
@@ -5703,6 +5719,68 @@ VOID TEST(HlsStartupVideoTest, MalformedNalHeadersKeepProtectionArmed)
     std::vector<std::string> hevc_irap(1, std::string("\x26\x01\x84\x88\x84", 5));
     HELPER_ASSERT_SUCCESS(hls_startup_write_video_samples(controller.get(), format.get(), 600, SrsVideoCodecIdHEVC,
                                                           SrsVideoAvcFrameTypeKeyFrame, SrsVideoHEVCFrameTraitPacketTypeCodedFrames, hevc_irap));
+    EXPECT_FALSE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->startup_video_written_);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A malformed replacement video sequence header updates the live SrsFormat but is rejected by the
+// HLS gate. A correctly tagged keyframe must still not unlock the wait, because it would write the
+// unusable config; only a usable config matching the approved one may start the first segment.
+VOID TEST(HlsStartupVideoTest, MalformedReplacementConfigDoesNotUnlockFirstFrame)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-config-replaced";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+    const std::string approved = controller->startup_video_config_;
+
+    // A replacement sequence header with forbidden_zero_bit set in its SPS is not usable. The
+    // parser still leaves it as the live format, but the HLS gate keeps the approved identity.
+    std::vector<char> invalid = format->vcodec_->avc_extra_data_;
+    ASSERT_GT((int)invalid.size(), 8);
+    invalid[8] = (char)(invalid[8] | 0x80);
+    format->vcodec_->avc_extra_data_ = invalid;
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_FALSE(controller->is_usable_video_config(format.get()));
+    EXPECT_NE(approved, controller->video_config_identity(format.get()));
+    EXPECT_EQ(approved, controller->startup_video_config_);
+    EXPECT_TRUE(controller->startup_video_protect_);
+
+    // The next correctly tagged AVC IDR would carry the invalid live config, so it must not
+    // unlock the gate or write any video.
+    const uint8_t idr[] = {0x65};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 100, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_FALSE(controller->startup_video_written_);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+    EXPECT_FALSE(muxer->has_written_video());
+    EXPECT_FALSE(muxer->has_published_segment());
+
+    // Restore the approved usable config. A duplicate header changes nothing; the next keyframe
+    // starts the first segment with exactly that config.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_EQ(approved, controller->startup_video_config_);
+    EXPECT_TRUE(controller->startup_video_protect_);
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 200, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
     EXPECT_FALSE(controller->startup_video_protect_);
     EXPECT_TRUE(controller->startup_video_written_);
 
@@ -6538,6 +6616,51 @@ VOID TEST(HlsStartupVideoTest, InternalRestartKeepsListedFirstSegment)
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
     HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
     EXPECT_FALSE(controller->startup_video_protect_);
+
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish(false));
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A segment whose TS was finalized but whose M3U8 refresh failed is never listed. The internal
+// restart of the same publish must not treat it as history, so protection can still arm before the
+// first actually listed entry.
+VOID TEST(HlsStartupVideoTest, FailedM3u8RefreshDoesNotMarkListedFirstSegment)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-refresh-failed";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    MockAppFactoryFailingWriters factory;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    muxer->app_factory_ = &factory;
+
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    // A full segment is written, then the playlist write fails while the TS itself was finalized.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    // Beyond the legacy startup retention, so the audio is written into the open segment instead of
+    // still being retained for a possible first video frame.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 0, 10));
+    ASSERT_TRUE(muxer->current_written_);
+    factory.fail_ = true;
+    HELPER_EXPECT_FAILED(muxer->segment_close());
+    factory.fail_ = false;
+    EXPECT_FALSE(muxer->has_published_segment());
+
+    // The reload/resume of the same publisher keeps that truth: there is no listed first segment,
+    // so a video config header still arms the wait.
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
+    EXPECT_FALSE(muxer->has_published_segment());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_TRUE(controller->startup_video_protect_);
 
     HELPER_EXPECT_SUCCESS(controller->on_unpublish(false));
     controller->dispose();
