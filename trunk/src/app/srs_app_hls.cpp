@@ -2045,6 +2045,11 @@ bool SrsHlsMuxer::has_published_segment()
     return published_in_publish_;
 }
 
+bool SrsHlsMuxer::has_written_video()
+{
+    return video_written_in_publish_;
+}
+
 bool SrsHlsMuxer::discard_unlisted_audio()
 {
     // Only an unlisted segment holding written audio but no video is the pure-audio first entry the
@@ -2522,8 +2527,9 @@ SrsHlsController::SrsHlsController()
     startup_video_timeout_ = 0;
     startup_audio_max_duration_ = SRS_HLS_STARTUP_AUDIO_MAX_DURATION_MS * SRS_UTIME_MILLISECONDS;
     startup_publish_start_ = 0;
+    startup_publish_cid_ = "";
     startup_video_protect_ = false;
-    startup_video_expected_ = false;
+    startup_video_config_ = "";
     startup_video_timeout_logged_ = false;
     startup_video_timed_out_ = false;
     startup_video_written_ = false;
@@ -2559,7 +2565,10 @@ srs_error_t SrsHlsController::initialize()
 void SrsHlsController::dispose()
 {
     reset_startup_audio();
-    reset_startup_video();
+    // The publish epoch belongs to the external publish. An idle dispose of a publisher that is
+    // still live must not restart or forget its first-frame deadline; the controller cycle keeps
+    // checking it while suspended, and a resume continues the same wait. An external unpublish
+    // has already reset the epoch before this dispose.
     muxer_->dispose();
 }
 
@@ -2595,21 +2604,175 @@ bool SrsHlsController::check_startup_video_deadline()
     startup_video_timeout_logged_ = true;
     startup_video_timed_out_ = true;
     srs_warn("hls: startup video timeout, url=%s, cid=%s, waited=%dms, timeout=%dms",
-             startup_stream_url_.c_str(), _srs_context->get_id().c_str(), srsu2msi(waited),
+             startup_stream_url_.c_str(), startup_publish_cid_.c_str(), srsu2msi(waited),
              srsu2msi(startup_video_timeout_));
 
     discard_startup_audio();
     startup_audio_active_ = true;
 
     if (muxer_->discard_segment()) {
-        srs_error_t err = muxer_->segment_open();
-        if (err != srs_success) {
-            srs_warn("hls: reopen segment after startup video timeout failed, %s", srs_error_desc(err).c_str());
-            srs_freep(err);
-        }
+        reopen_after_discard();
     }
 
     return true;
+}
+
+// Validate the structure of an AVCDecoderConfigurationRecord (the avcC bytes carried by the FLV
+// sequence header). Nonempty extra data alone is not enough: a truncated or malformed record cannot
+// decode the frames that follow it.
+static bool srs_hls_startup_avc_config_usable(const std::vector<char> &extra)
+{
+    size_t nn = extra.size();
+    if (nn < 7) {
+        return false;
+    }
+
+    const uint8_t *p = (const uint8_t *)&extra[0];
+    if (p[0] != 1) {
+        return false;
+    }
+
+    // lengthSizeMinusOne is two bits; the value 2 is reserved.
+    if ((p[4] & 0x03) == 2) {
+        return false;
+    }
+
+    int num_sps = p[5] & 0x1f;
+    if (num_sps <= 0) {
+        return false;
+    }
+
+    size_t pos = 6;
+    bool has_sps = false, has_pps = false;
+    for (int i = 0; i < num_sps; i++) {
+        if (pos + 2 > nn) {
+            return false;
+        }
+        size_t len = ((size_t)p[pos] << 8) | (size_t)p[pos + 1];
+        pos += 2;
+        if (len <= 0 || pos + len > nn) {
+            return false;
+        }
+        // The NAL unit header of an SPS has type 7.
+        if ((p[pos] & 0x1f) == 7) {
+            has_sps = true;
+        }
+        pos += len;
+    }
+
+    if (pos + 1 > nn) {
+        return false;
+    }
+    int num_pps = p[pos++];
+    for (int i = 0; i < num_pps; i++) {
+        if (pos + 2 > nn) {
+            return false;
+        }
+        size_t len = ((size_t)p[pos] << 8) | (size_t)p[pos + 1];
+        pos += 2;
+        if (len <= 0 || pos + len > nn) {
+            return false;
+        }
+        // The NAL unit header of a PPS has type 8.
+        if ((p[pos] & 0x1f) == 8) {
+            has_pps = true;
+        }
+        pos += len;
+    }
+
+    return has_sps && has_pps;
+}
+
+// Validate the structure of an HEVCDecoderConfigurationRecord. A usable record has at least one
+// array for each parameter set type, and every declared NAL unit fits in the record.
+static bool srs_hls_startup_hevc_config_usable(const std::vector<char> &extra)
+{
+    size_t nn = extra.size();
+    if (nn < 23) {
+        return false;
+    }
+
+    const uint8_t *p = (const uint8_t *)&extra[0];
+    if (p[0] != 1) {
+        return false;
+    }
+
+    // The fixed record header is 22 bytes and numOfArrays follows it.
+    size_t pos = 22;
+    int num_arrays = p[pos++];
+    bool has_vps = false, has_sps = false, has_pps = false;
+    for (int i = 0; i < num_arrays; i++) {
+        if (pos + 3 > nn) {
+            return false;
+        }
+        int nalu_type = p[pos] & 0x3f;
+        int num_nalus = ((int)p[pos + 1] << 8) | (int)p[pos + 2];
+        pos += 3;
+        if (num_nalus <= 0) {
+            return false;
+        }
+
+        for (int j = 0; j < num_nalus; j++) {
+            if (pos + 2 > nn) {
+                return false;
+            }
+            size_t len = ((size_t)p[pos] << 8) | (size_t)p[pos + 1];
+            pos += 2;
+            if (len <= 0 || pos + len > nn) {
+                return false;
+            }
+            if (nalu_type == 32) {
+                has_vps = true;
+            } else if (nalu_type == 33) {
+                has_sps = true;
+            } else if (nalu_type == 34) {
+                has_pps = true;
+            }
+            pos += len;
+        }
+    }
+
+    return has_vps && has_sps && has_pps;
+}
+
+bool SrsHlsController::is_usable_video_config(SrsFormat *format)
+{
+    if (!format || !format->vcodec_) {
+        return false;
+    }
+
+    SrsVideoCodecId vcodec = format->vcodec_->id_;
+    if (vcodec == SrsVideoCodecIdAVC) {
+        return srs_hls_startup_avc_config_usable(format->vcodec_->avc_extra_data_);
+    }
+    if (vcodec == SrsVideoCodecIdHEVC) {
+        return srs_hls_startup_hevc_config_usable(format->vcodec_->avc_extra_data_);
+    }
+    return false;
+}
+
+std::string SrsHlsController::video_config_identity(SrsFormat *format)
+{
+    std::string identity;
+    if (!format || !format->vcodec_) {
+        return identity;
+    }
+
+    identity.push_back((char)format->vcodec_->id_);
+    const std::vector<char> &extra = format->vcodec_->avc_extra_data_;
+    if (!extra.empty()) {
+        identity.append(&extra[0], extra.size());
+    }
+    return identity;
+}
+
+void SrsHlsController::reopen_after_discard()
+{
+    srs_error_t err = muxer_->segment_open();
+    if (err != srs_success) {
+        srs_warn("hls: reopen segment after discard failed, %s", srs_error_desc(err).c_str());
+        srs_freep(err);
+    }
 }
 
 bool SrsHlsController::can_arm_startup_video()
@@ -2625,7 +2788,6 @@ void SrsHlsController::arm_startup_video()
     }
 
     startup_video_protect_ = true;
-    startup_video_expected_ = true;
     startup_video_timeout_logged_ = false;
     startup_video_timed_out_ = false;
     startup_video_written_ = false;
@@ -2653,6 +2815,13 @@ bool SrsHlsController::is_startup_video_frame(SrsParsedVideoPacket *frame, SrsFo
         return false;
     }
 
+    // The TS writer emits a PCR only for a frame the FLV tag marks as a keyframe. A packet whose
+    // NAL bytes look like an IDR but whose tag does not would produce a first listed segment with
+    // no PCR, so both the tag and the actual payload must agree.
+    if (frame->frame_type_ != SrsVideoAvcFrameTypeKeyFrame) {
+        return false;
+    }
+
     // Only media NALUs carry a decodable picture. A sequence header or end-of-sequence packet is
     // not a picture, even when the FLV frame type says keyframe.
     SrsVideoAvcFrameTrait packet_type = frame->avc_packet_type_;
@@ -2672,9 +2841,11 @@ bool SrsHlsController::is_startup_video_frame(SrsParsedVideoPacket *frame, SrsFo
     // Look at the actual NAL payload instead of the parsed has_idr_ flag: a lone FLV keyframe flag,
     // a config-only packet, or an HEVC frame whose last NALU is not an IRAP must not count. The
     // HEVC flag in SrsParsedVideoPacket is overwritten by each NALU, so it is not reliable here.
+    // A NAL unit needs its one-byte header plus a real slice header; a one-byte "0x65" payload is
+    // only a type bit, not decodable media.
     for (int i = 0; i < nn; i++) {
         SrsNaluSample *sample = &frame->samples_[i];
-        if (!sample->bytes_ || sample->size_ <= 0) {
+        if (!sample->bytes_ || sample->size_ < 5) {
             continue;
         }
 
@@ -2701,8 +2872,9 @@ void SrsHlsController::reset_startup_video()
     startup_audio_max_duration_ = SRS_HLS_STARTUP_AUDIO_MAX_DURATION_MS * SRS_UTIME_MILLISECONDS;
     startup_publish_start_ = 0;
     startup_stream_url_ = "";
+    startup_publish_cid_ = "";
     startup_video_protect_ = false;
-    startup_video_expected_ = false;
+    startup_video_config_ = "";
     startup_video_timeout_logged_ = false;
     startup_video_timed_out_ = false;
     startup_video_written_ = false;
@@ -2857,29 +3029,22 @@ void SrsHlsController::trim_startup_audio_for_video(int64_t video_dts)
     int64_t latest = video_dts + window;
 
     // Keep the audio around the actual keyframe media time, in its original order and with its
-    // original timestamps. Audio entirely before the window, or so far after it that a timestamp
-    // jump would stretch the first entry, is removed.
-    while (!startup_audio_.empty()) {
+    // original timestamps. Every message is tested against its own span: a timestamp jump can place
+    // an out-of-window aggregate between two in-window ones, which trimming only the head and tail
+    // would retain.
+    std::vector<SrsTsMessage *> kept;
+    for (size_t i = 0; i < startup_audio_.size(); i++) {
+        SrsTsMessage *msg = startup_audio_[i];
         int64_t start_dts = 0, end_dts = 0;
         size_t bytes = 0;
-        srs_hls_startup_message_span(startup_audio_.front(), &start_dts, &end_dts, &bytes);
-        if (end_dts >= earliest) {
-            break;
+        srs_hls_startup_message_span(msg, &start_dts, &end_dts, &bytes);
+        if (end_dts < earliest || start_dts > latest) {
+            srs_freep(msg);
+            continue;
         }
-        srs_freep(startup_audio_.front());
-        startup_audio_.erase(startup_audio_.begin());
+        kept.push_back(msg);
     }
-
-    while (!startup_audio_.empty()) {
-        int64_t start_dts = 0, end_dts = 0;
-        size_t bytes = 0;
-        srs_hls_startup_message_span(startup_audio_.back(), &start_dts, &end_dts, &bytes);
-        if (start_dts <= latest) {
-            break;
-        }
-        srs_freep(startup_audio_.back());
-        startup_audio_.pop_back();
-    }
+    startup_audio_.swap(kept);
 
     if (tsmc_ && tsmc_->audio_) {
         int64_t start_dts = 0, end_dts = 0;
@@ -3054,7 +3219,7 @@ int SrsHlsController::deviation()
     return muxer_->deviation();
 }
 
-srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
+srs_error_t SrsHlsController::on_publish(ISrsRequest *req, bool external_publish)
 {
     srs_error_t err = srs_success;
 
@@ -3092,9 +3257,13 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
     bool recover = config_->get_hls_recover(vhost);
 
     // A new publish must not inherit any media or tracking of the previous one, including a tail a
-    // failed flush left cached. Do this before the muxer drops the previously open segment.
+    // failed flush left cached. Do this before the muxer drops the previously open segment. An
+    // internal (reload or resume) publish keeps the publish epoch of the same publisher, including
+    // its pinned settings and first-frame deadline; it only releases the old unpublished queue.
     reset_startup_audio();
-    reset_startup_video();
+    if (external_publish) {
+        reset_startup_video();
+    }
 
     if ((err = muxer_->on_publish(req)) != srs_success) {
         return srs_error_wrap(err, "muxer publish");
@@ -3117,12 +3286,19 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
     reset_startup_audio_tracking();
     startup_audio_active_ = true;
 
-    // Fix the startup settings of this publish. A reload or a new publish reads the configuration
-    // again, so an adjusted value applies to the next publish only.
-    startup_audio_max_duration_ = config_->get_hls_startup_audio_max_duration(vhost);
-    startup_video_timeout_ = config_->get_hls_startup_video_timeout(vhost);
-    startup_publish_start_ = srs_time_monotonic();
-    startup_stream_url_ = req->get_stream_url();
+    // Fix the startup settings of this publish at the external publish only. A reload or a resume
+    // of the same publisher keeps them, so a configuration change cannot retime the pending
+    // deadline or silently change what the wait promised; the next external publish reads them
+    // again.
+    if (external_publish) {
+        startup_audio_max_duration_ = config_->get_hls_startup_audio_max_duration(vhost);
+        startup_video_timeout_ = config_->get_hls_startup_video_timeout(vhost);
+        startup_publish_start_ = srs_time_monotonic();
+        startup_stream_url_ = req->get_stream_url();
+        // The timer and the publisher run in different coroutines with different context ids. Use
+        // the publisher's own id in every alarm of this publish.
+        startup_publish_cid_ = _srs_context->get_id().c_str();
+    }
 
     // This config item is used in SrsHls, we just log its value here.
     // If enabled, directly turn FLV timestamp to TS DTS.
@@ -3136,7 +3312,7 @@ srs_error_t SrsHlsController::on_publish(ISrsRequest *req)
     return err;
 }
 
-srs_error_t SrsHlsController::on_unpublish()
+srs_error_t SrsHlsController::on_unpublish(bool external_publish)
 {
     srs_error_t err = srs_success;
 
@@ -3189,9 +3365,12 @@ srs_error_t SrsHlsController::on_unpublish()
         return srs_error_wrap(err, "muxer unpublish");
     }
 
-    // The protection of this publication is over. No timer or expectation may survive it, even
-    // when hls_dispose is zero and dispose() will not reach the controller.
-    reset_startup_video();
+    // The protection of this publication is over only when the publisher itself leaves. A reload or
+    // an idle dispose of the same publisher keeps the epoch, so its deadline and logs are not
+    // restarted by the internal unpublish/publish cycle.
+    if (external_publish) {
+        reset_startup_video();
+    }
 
     return err;
 }
@@ -3199,14 +3378,32 @@ srs_error_t SrsHlsController::on_unpublish()
 // LCOV_EXCL_START
 srs_error_t SrsHlsController::on_sequence_header(SrsMediaPacket *msg, SrsFormat *format)
 {
-    // Audio sequence headers also come through this entry. Only a supported and valid AVC/HEVC
-    // config header can establish that this publish expects video; an audio config packet must
-    // never arm the startup protection.
-    if (format && format->video_ && format->vcodec_ &&
-        (format->vcodec_->id_ == SrsVideoCodecIdAVC || format->vcodec_->id_ == SrsVideoCodecIdHEVC) &&
-        format->video_->avc_packet_type_ == SrsVideoAvcFrameTraitSequenceHeader &&
-        format->vcodec_->is_avc_codec_ok() && can_arm_startup_video()) {
-        arm_startup_video();
+    // Audio sequence headers also come through this entry, and SrsFormat keeps the previous video
+    // parse on the same object. Only a video packet can establish that this publish expects video;
+    // the packet kind and the sequence-header packet type must both agree, and the AVC/HEVC config
+    // record must be structurally usable.
+    bool video_header = msg && msg->is_video() && format && format->video_ && format->vcodec_ &&
+                        format->is_avc_sequence_header() && is_usable_video_config(format);
+    if (video_header) {
+        std::string identity = video_config_identity(format);
+        if (startup_video_protect_ && !startup_video_written_) {
+            // A different sequence header while the wait is armed invalidates the retained audio
+            // and the unlisted temp written under the old config. Drop them and keep waiting for a
+            // decodable keyframe of the new config; a duplicate header changes nothing.
+            if (identity != startup_video_config_) {
+                startup_video_config_ = identity;
+                discard_startup_audio();
+                startup_audio_active_ = true;
+                if (muxer_->discard_segment()) {
+                    reopen_after_discard();
+                }
+                srs_warn("hls: startup video config changed while waiting, discarded startup data, url=%s",
+                         startup_stream_url_.c_str());
+            }
+        } else if (can_arm_startup_video()) {
+            startup_video_config_ = identity;
+            arm_startup_video();
+        }
     }
 
     // A video sequence header only marks the segment for the discontinuity; the codec is applied at the first video
@@ -3225,6 +3422,15 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
 {
     srs_error_t err = srs_success;
     SrsParsedAudioPacket *frame = format->audio_;
+
+    // Under startup video protection, only AAC is retained for the first video segment. Another
+    // audio codec (MP3 or anything else the source switches to) must not enter HLS while the wait is
+    // armed: writing it would either list a pure-audio first entry or change the segment's track
+    // set before the video. Drop it and keep waiting; after a decodable video is written, the
+    // ordinary codec handling below applies as before. Without protection this is the old path.
+    if (startup_video_protect_ && frame->acodec()->id_ != SrsAudioCodecIdAAC) {
+        return err;
+    }
 
     // Reset the aac samples counter when DTS jitter.
     if (previous_audio_dts_ > shared_audio->timestamp_) {
@@ -3264,21 +3470,13 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
         dts = shared_audio->timestamp_ * 90;
     }
 
-    // Startup retention is AAC-only: an MP3 prefix takes the ordinary audio-only path. When the codec
-    // changes while AAC is retained, hand every retained group and the pending aggregate to the flow
-    // under the old AAC codec first, then apply the new codec, so queued AAC keeps the PMT it was
-    // decoded with. A frame without media does not change the codec.
+    // Startup retention is AAC-only: a non-AAC prefix takes the ordinary audio-only path. When the
+    // codec changes while AAC is retained, hand every retained group and the pending aggregate to
+    // the flow under the old AAC codec first, then apply the new codec, so queued AAC keeps the PMT
+    // it was decoded with. A frame without media does not change the codec.
     bool frame_has_payload = frame->nb_samples_ > 0;
     if (frame_has_payload && muxer_->latest_acodec() != frame->acodec()->id_ &&
         frame->acodec()->id_ != SrsAudioCodecIdAAC && startup_audio_active_) {
-        // Protection retains AAC only. If the audio codec changes to MP3 while video is still
-        // pending, fall back to the existing audio-only policy instead of keeping a half-armed
-        // state with no retained audio, and let the next publish read its settings again.
-        if (startup_video_protect_) {
-            srs_warn("hls: startup video protection ends on audio codec change, url=%s", startup_stream_url_.c_str());
-            startup_video_protect_ = false;
-            startup_video_expected_ = false;
-        }
         if ((err = flush_startup_audio()) != srs_success) {
             return srs_error_wrap(err, "hls: flush startup audio");
         }
@@ -3365,12 +3563,32 @@ srs_error_t SrsHlsController::write_audio(SrsMediaPacket *shared_audio, SrsForma
         // triggered. Completed aggregates keep the existing grouping; over either bound, the oldest
         // audio is evicted, including the pending aggregate when it alone exceeds the caps.
         if (startup_video_protect_) {
+            bool dropped_empty = false;
             if (!muxer_->pure_audio() || !tsmc_->audio_ ||
                 dts - tsmc_->audio_->start_pts_ >= SRS_CONSTS_HLS_PURE_AUDIO_AGGREGATE) {
                 if (tsmc_->audio_) {
-                    startup_audio_.push_back(tsmc_->audio_);
+                    // An aggregate without payload (zero-sample frames or a bad DTS) is a no-op
+                    // for the muxer. Do not retain it, or consecutive such frames accumulate
+                    // empty messages that later flush and eviction have to churn through.
+                    if (tsmc_->audio_->payload_ && tsmc_->audio_->payload_->length() > 0) {
+                        startup_audio_.push_back(tsmc_->audio_);
+                    } else {
+                        srs_freep(tsmc_->audio_);
+                        dropped_empty = true;
+                    }
                     tsmc_->set_audio(NULL);
                 }
+            }
+
+            // The still-cached aggregate belongs to the same protection buffer. Free it too while
+            // it holds no payload, so the next frame starts from a clean message.
+            if (tsmc_->audio_ && (!tsmc_->audio_->payload_ || tsmc_->audio_->payload_->length() <= 0)) {
+                srs_freep(tsmc_->audio_);
+                dropped_empty = true;
+            }
+
+            if (dropped_empty) {
+                recompute_startup_audio_tracking();
             }
 
             evict_startup_audio();
@@ -3489,6 +3707,15 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
         return err;
     }
     if (startup_waiting) {
+        // A failed earlier first-video write may have discarded and closed the temp segment while
+        // the wait continues. Reopen a fresh one before this valid keyframe, so the flush below
+        // writes real media instead of reporting success against no segment.
+        if (!muxer_->is_segment_open()) {
+            if ((err = muxer_->segment_open()) != srs_success) {
+                return srs_error_wrap(err, "hls: reopen segment for startup video");
+            }
+        }
+
         // Use the actual keyframe media time to keep only the audio near it, preserving timestamps
         // and order, before the retained prefix is written into the first video segment.
         trim_startup_audio_for_video(dts);
@@ -3609,18 +3836,20 @@ srs_error_t SrsHlsController::write_video(SrsMediaPacket *shared_video, SrsForma
     // The first decodable video is now actually written. End the wait so the following audio and
     // video use the ordinary flow, and log the recovery of a publication that timed out earlier
     // with the media time of the first frame. The muxer reports success without freeing the cache
-    // when no segment is open, so a cached frame means it was not written and the wait continues.
-    if (startup_waiting && tsmc_->video_ == NULL) {
+    // when no segment is open, so require both a freed cache and a real video write, otherwise a
+    // later keyframe retries cleanly instead of being marked ready against a closed writer.
+    if (startup_waiting && tsmc_->video_ == NULL && muxer_->has_written_video()) {
         startup_video_written_ = true;
         startup_video_protect_ = false;
 
         if (startup_video_timed_out_) {
             srs_warn("hls: startup video recovered after timeout, url=%s, cid=%s, waited=%dms, first_frame=%dms",
-                     startup_stream_url_.c_str(), _srs_context->get_id().c_str(),
+                     startup_stream_url_.c_str(), startup_publish_cid_.c_str(),
                      srsu2msi(srs_time_monotonic() - startup_publish_start_), (int)(dts / 90));
         } else {
-            srs_trace("hls: startup video ready, url=%s, waited=%dms, first_frame=%dms",
-                      startup_stream_url_.c_str(), srsu2msi(srs_time_monotonic() - startup_publish_start_), (int)(dts / 90));
+            srs_trace("hls: startup video ready, url=%s, cid=%s, waited=%dms, first_frame=%dms",
+                      startup_stream_url_.c_str(), startup_publish_cid_.c_str(),
+                      srsu2msi(srs_time_monotonic() - startup_publish_start_), (int)(dts / 90));
         }
 
         startup_video_timed_out_ = false;
@@ -3731,7 +3960,7 @@ srs_error_t SrsHlsMp4Controller::cycle()
     return srs_success;
 }
 
-srs_error_t SrsHlsMp4Controller::on_publish(ISrsRequest *req)
+srs_error_t SrsHlsMp4Controller::on_publish(ISrsRequest *req, bool external_publish)
 {
     srs_error_t err = srs_success;
 
@@ -3758,7 +3987,7 @@ srs_error_t SrsHlsMp4Controller::on_publish(ISrsRequest *req)
     return err;
 }
 
-srs_error_t SrsHlsMp4Controller::on_unpublish()
+srs_error_t SrsHlsMp4Controller::on_unpublish(bool external_publish)
 {
     srs_error_t err = srs_success;
     req_ = NULL;
@@ -3943,8 +4172,8 @@ srs_error_t SrsHls::do_reload(int *reloading, int *reloaded, int *refreshed)
     reloading_ = true;
     *reloading = 1;
 
-    on_unpublish();
-    if ((err = on_publish()) != srs_success) {
+    unpublish_controller(false);
+    if ((err = publish_controller(false)) != srs_success) {
         return srs_error_wrap(err, "hls publish failed");
     }
     *reloaded = 1;
@@ -3965,9 +4194,11 @@ srs_error_t SrsHls::do_reload(int *reloading, int *reloaded, int *refreshed)
 // LCOV_EXCL_START
 void SrsHls::dispose()
 {
-    // Call on_unpublish only if still enabled to avoid duplicate calls.
+    // Call on_unpublish only if still enabled to avoid duplicate calls. This dispose may be the
+    // idle dispose of a publisher that is still live, so it must not end the publish epoch: the
+    // same publisher's next media resumes the HLS with its pinned startup settings.
     if (enabled_) {
-        on_unpublish();
+        unpublish_controller(false);
     }
 
     // Ignore when hls_dispose disabled.
@@ -3998,15 +4229,17 @@ srs_error_t SrsHls::cycle()
     if (unpublishing_)
         return err;
 
+    // Regular periodic work of the controller, such as the startup video deadline, must run even
+    // when hls_dispose is disabled, when the HLS is suspended by an idle dispose, and while a
+    // reload is pending with no media to drive it. The deadline belongs to the external publish,
+    // so none of those internal states may pause it. It never waits or blocks distribution.
+    if (controller_ && (err = controller_->cycle()) != srs_success) {
+        return srs_error_wrap(err, "hls: cycle");
+    }
+
     // When reloading, we must wait for it done.
     if (async_reload_)
         return err;
-
-    // Regular periodic work of the controller, such as the startup video deadline, must run even
-    // when hls_dispose is disabled and no media arrives. It never waits or blocks distribution.
-    if (enabled_ && controller_ && (err = controller_->cycle()) != srs_success) {
-        return srs_error_wrap(err, "hls: cycle");
-    }
 
     // If not unpublishing and not reloading, try to dispose HLS stream.
     srs_utime_t hls_dispose = config_->get_hls_dispose(req_->vhost_);
@@ -4040,7 +4273,7 @@ srs_error_t SrsHls::resume()
     suspended_ = false;
     srs_trace("hls resume %s, media after the dispose", req_->get_stream_url().c_str());
 
-    if ((err = on_publish()) != srs_success) {
+    if ((err = publish_controller(false)) != srs_success) {
         return srs_error_wrap(err, "hls publish");
     }
 
@@ -4090,6 +4323,11 @@ srs_error_t SrsHls::initialize(ISrsOriginHub *h, ISrsRequest *r)
 
 srs_error_t SrsHls::on_publish()
 {
+    return publish_controller(true);
+}
+
+srs_error_t SrsHls::publish_controller(bool external_publish)
+{
     srs_error_t err = srs_success;
 
     // update the hls time, for hls_dispose.
@@ -4105,7 +4343,7 @@ srs_error_t SrsHls::on_publish()
         return err;
     }
 
-    if ((err = controller_->on_publish(req_)) != srs_success) {
+    if ((err = controller_->on_publish(req_, external_publish)) != srs_success) {
         return srs_error_wrap(err, "hls: on publish");
     }
 
@@ -4122,6 +4360,11 @@ srs_error_t SrsHls::on_publish()
 
 void SrsHls::on_unpublish()
 {
+    unpublish_controller(true);
+}
+
+void SrsHls::unpublish_controller(bool external_publish)
+{
     srs_error_t err = srs_success;
 
     // The stream is unpublished, so no media resumes a suspended HLS.
@@ -4137,7 +4380,7 @@ void SrsHls::on_unpublish()
         return;
     unpublishing_ = true;
 
-    if ((err = controller_->on_unpublish()) != srs_success) {
+    if ((err = controller_->on_unpublish(external_publish)) != srs_success) {
         srs_warn("hls: ignore unpublish failed %s", srs_error_desc(err).c_str());
         srs_freep(err);
     }

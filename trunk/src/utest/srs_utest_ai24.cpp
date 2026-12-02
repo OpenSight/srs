@@ -740,6 +740,8 @@ public:
     virtual bool is_segment_absolutely_overflow() { return false; }
     virtual bool wait_keyframe() { return false; }
     virtual bool has_published_segment() { return false; }
+    virtual bool has_written_video() { return false; }
+    virtual bool is_segment_open() { return true; }
     virtual bool discard_unlisted_audio() { return false; }
     virtual srs_error_t on_publish(ISrsRequest *req) { return srs_success; }
     virtual srs_error_t on_unpublish() { return srs_success; }
@@ -2605,21 +2607,22 @@ static srs_error_t hls_startup_write_video_codec(SrsHlsController *controller, S
     format->video_->avc_packet_type_ = SrsVideoAvcFrameTraitNALU;
     format->video_->has_aud_ = true;
 
-    char *video_payload = new char[4];
+    char *video_payload = new char[5];
     // 0x65 is an AVC IDR; 0x26 is an HEVC IDR_W_RADL.
     video_payload[0] = codec == SrsVideoCodecIdHEVC ? 0x26 : 0x65;
     video_payload[1] = 0x88;
     video_payload[2] = 0x84;
     video_payload[3] = 0x00;
+    video_payload[4] = 0x21;
 
     SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
     video_packet->timestamp_ = timestamp_ms;
     video_packet->message_type_ = SrsFrameTypeVideo;
-    video_packet->wrap(video_payload, 4);
+    video_packet->wrap(video_payload, 5);
 
     format->video_->nb_samples_ = 1;
     format->video_->samples_[0].bytes_ = video_payload;
-    format->video_->samples_[0].size_ = 4;
+    format->video_->samples_[0].size_ = 5;
 
     return controller->write_video(video_packet.get(), format);
 }
@@ -5372,15 +5375,43 @@ VOID TEST(HlsStartupFailureTest, FirstVideoConsumesTheTailAndClearsTheGuard)
 
 // --- Startup video protection --------------------------------------------------------------------
 
-// Prepare a valid AVC/HEVC video config header. is_avc_codec_ok() is nonempty extra data, which is
-// the only validity the controller checks before arming.
+// A real 41-byte AVCDecoderConfigurationRecord from an H.264 FLV sequence header: version 1,
+// one 25-byte SPS (NAL type 7) and one 5-byte PPS (NAL type 8).
+static const uint8_t hls_startup_avcc[] = {
+    0x01, 0x64, 0x00, 0x20, 0xff, 0xe1, 0x00, 0x19, 0x67, 0x64, 0x00, 0x20, 0xac, 0xd9,
+    0x40, 0xc0, 0x29, 0xb0, 0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00,
+    0x32, 0x0f, 0x18, 0x31, 0x96, 0x01, 0x00, 0x05, 0x68, 0xeb, 0xec, 0xb2, 0x2c,
+};
+
+// A structurally valid HEVCDecoderConfigurationRecord: version 1, one array each for VPS (32),
+// SPS (33) and PPS (34), and NAL unit lengths that fit the record.
+static const uint8_t hls_startup_hvcc[] = {
+    0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x5d, 0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 0x03,
+    0x20, 0x00, 0x01, 0x00, 0x18,
+    0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+    0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5d, 0x95, 0x98, 0x09,
+    0x21, 0x00, 0x01, 0x00, 0x28,
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x03, 0x00, 0x5d, 0xa0, 0x02, 0x80, 0x80, 0x2d, 0x16,
+    0x59, 0x59, 0xa4, 0x93, 0x2b, 0xc0, 0x5a, 0x02, 0x02, 0x02, 0x04, 0x02,
+    0x02, 0x04, 0x10, 0x00,
+    0x22, 0x00, 0x01, 0x00, 0x07,
+    0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40,
+};
+
+// Prepare a valid AVC/HEVC video config header with a structurally usable decoder config record.
 static srs_error_t hls_startup_prepare_video_sh(SrsFormat *format, SrsVideoCodecId codec)
 {
     srs_freep(format->video_);
     srs_freep(format->vcodec_);
     format->vcodec_ = new SrsVideoCodecConfig();
     format->vcodec_->id_ = codec;
-    format->vcodec_->avc_extra_data_.assign(4, (char)0x01);
+
+    const uint8_t *config = codec == SrsVideoCodecIdHEVC ? hls_startup_hvcc : hls_startup_avcc;
+    size_t config_size = codec == SrsVideoCodecIdHEVC ? sizeof(hls_startup_hvcc) : sizeof(hls_startup_avcc);
+    format->vcodec_->avc_extra_data_.assign((const char *)config, (const char *)config + config_size);
+
     format->video_ = new SrsParsedVideoPacket();
     srs_error_t err = format->video_->initialize(format->vcodec_);
     if (err != srs_success) {
@@ -5391,24 +5422,11 @@ static srs_error_t hls_startup_prepare_video_sh(SrsFormat *format, SrsVideoCodec
     return srs_success;
 }
 
-// Prepare a valid AAC audio config header, with no video codec in the format, as the audio path
-// delivers it through on_sequence_header.
-static srs_error_t hls_startup_prepare_audio_sh(SrsFormat *format)
-{
-    srs_error_t err = hls_startup_prepare_aac(format);
-    if (err != srs_success) {
-        return srs_error_wrap(err, "init audio");
-    }
-    format->audio_->aac_packet_type_ = SrsAudioAacFrameTraitSequenceHeader;
-    srs_freep(format->video_);
-    srs_freep(format->vcodec_);
-    return srs_success;
-}
-
-static srs_error_t hls_startup_send_sequence_header(SrsHlsController *controller, SrsFormat *format)
+static srs_error_t hls_startup_send_sequence_header(SrsHlsController *controller, SrsFormat *format,
+                                                    SrsFrameType message_type = SrsFrameTypeVideo)
 {
     SrsUniquePtr<SrsMediaPacket> msg(new SrsMediaPacket());
-    msg->message_type_ = SrsFrameTypeVideo;
+    msg->message_type_ = message_type;
     return controller->on_sequence_header(msg.get(), format);
 }
 
@@ -5417,7 +5435,8 @@ static srs_error_t hls_startup_send_sequence_header(SrsHlsController *controller
 // a config packet whose payload looks like an IDR, or an HEVC frame with IRAP then non-IRAP NALUs.
 static srs_error_t hls_startup_write_video_nalus(SrsHlsController *controller, SrsFormat *format, int timestamp_ms,
                                                  SrsVideoCodecId codec, SrsVideoAvcFrameType frame_type,
-                                                 SrsVideoAvcFrameTrait packet_type, const uint8_t *nalus, int count)
+                                                 SrsVideoAvcFrameTrait packet_type, const uint8_t *nalus, int count,
+                                                 int sample_size = 5)
 {
     srs_error_t err = srs_success;
 
@@ -5432,33 +5451,34 @@ static srs_error_t hls_startup_write_video_nalus(SrsHlsController *controller, S
     format->video_->frame_type_ = frame_type;
     format->video_->avc_packet_type_ = packet_type;
 
-    char *payload = count > 0 ? new char[count * 4] : NULL;
+    char *payload = count > 0 ? new char[count * sample_size] : NULL;
     for (int i = 0; i < count; i++) {
-        char *sample = payload + i * 4;
+        char *sample = payload + i * sample_size;
         sample[0] = (char)nalus[i];
-        sample[1] = (char)0x88;
-        sample[2] = (char)0x84;
-        sample[3] = (char)0x00;
+        for (int j = 1; j < sample_size; j++) {
+            sample[j] = (char)(j % 2 == 0 ? 0x84 : 0x88);
+        }
     }
 
     SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
     video_packet->timestamp_ = timestamp_ms;
     video_packet->message_type_ = SrsFrameTypeVideo;
     if (payload) {
-        video_packet->wrap(payload, count * 4);
+        video_packet->wrap(payload, count * sample_size);
     }
 
     format->video_->nb_samples_ = count;
     for (int i = 0; i < count; i++) {
-        format->video_->samples_[i].bytes_ = payload + i * 4;
-        format->video_->samples_[i].size_ = 4;
+        format->video_->samples_[i].bytes_ = payload + i * sample_size;
+        format->video_->samples_[i].size_ = sample_size;
     }
 
     return controller->write_video(video_packet.get(), format);
 }
 
-// Audio config packets also come through on_sequence_header. They must not establish video
-// expectation or arm protection.
+// Audio config packets also come through on_sequence_header. SrsFormat keeps the last video parse
+// on the same object, so an audio packet must not arm through a stale video sequence header left
+// by an earlier video packet.
 VOID TEST(HlsStartupVideoTest, AudioSequenceHeaderDoesNotArmProtection)
 {
     srs_error_t err;
@@ -5472,14 +5492,24 @@ VOID TEST(HlsStartupVideoTest, AudioSequenceHeaderDoesNotArmProtection)
     HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
 
     SrsUniquePtr<SrsFormat> format(new SrsFormat());
-    HELPER_ASSERT_SUCCESS(hls_startup_prepare_audio_sh(format.get()));
-    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    // Establish a video sequence header on the format, as a previous video packet would, then let
+    // the audio parser replace only the audio fields. The stale video parse is exactly what the
+    // old arming condition would have accepted.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    format->audio_->aac_packet_type_ = SrsAudioAacFrameTraitSequenceHeader;
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get(), SrsFrameTypeAudio));
 
     EXPECT_FALSE(controller->startup_video_protect_);
-    EXPECT_FALSE(controller->startup_video_expected_);
     SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
     ASSERT_TRUE(muxer != NULL);
     EXPECT_EQ(0, (int)muxer->segments_->size());
+
+    // A real video config header with only nonempty but malformed extra bytes is not usable either.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    format->vcodec_->avc_extra_data_.assign(4, (char)0x01);
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_FALSE(controller->startup_video_protect_);
 
     controller->dispose();
     hls_startup_cleanup(stream);
@@ -5512,7 +5542,6 @@ VOID TEST(HlsStartupVideoTest, VideoConfigHeaderArmsAndWaitsForRealIdr)
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
     HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
     EXPECT_TRUE(controller->startup_video_protect_);
-    EXPECT_TRUE(controller->startup_video_expected_);
     EXPECT_FALSE(controller->startup_audio_.empty());
 
     // Keyframe flag but a non-IDR slice: not decodable entry.
@@ -5528,6 +5557,19 @@ VOID TEST(HlsStartupVideoTest, VideoConfigHeaderArmsAndWaitsForRealIdr)
     HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 850, SrsVideoCodecIdAVC,
                                                         SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitSequenceHeader, idr, 1));
     EXPECT_TRUE(controller->startup_video_protect_);
+
+    // An actual IDR NAL tagged as a non-keyframe would make the TS writer skip the PCR, so the
+    // first listed segment could have none. The FLV tag must agree with the payload.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 875, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeInterFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
+
+    // A one-byte sample is only an IDR type bit, not a decodable access NAL.
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 885, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1, 1));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->tsmc_->video_ == NULL);
 
     // A real IDR starts the first listed entry, carrying the retained audio and the video together.
     HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 900, SrsVideoCodecIdAVC,
@@ -5912,7 +5954,6 @@ VOID TEST(HlsStartupVideoTest, DefaultTimeoutKeepsLegacyRetention)
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
     HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
     EXPECT_FALSE(controller->startup_video_protect_);
-    EXPECT_FALSE(controller->startup_video_expected_);
 
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
     // 1.5s prefix: within the legacy 2s media span, so it stays retained and merges with the IDR.
@@ -6057,19 +6098,38 @@ VOID TEST(HlsStartupVideoTest, FailedFirstVideoWriteKeepsWaitWithoutLeaking)
     EXPECT_TRUE(controller->startup_audio_active_);
     EXPECT_TRUE(controller->tsmc_->video_ == NULL);
     EXPECT_FALSE(muxer->is_segment_open());
+    EXPECT_FALSE(muxer->has_written_video());
     EXPECT_FALSE(SrsPath().exists(failed_tmp));
     EXPECT_FALSE(SrsPath().exists(failed_file));
     EXPECT_EQ(0, (int)muxer->segments_->size());
 
-    // Ending the armed publish drops the wait; no pure-audio or partial entry is listed.
+    // The error policy keeps the publication alive. A later valid keyframe must reopen a fresh
+    // temporary segment and write real media, not mark the wait ready against the closed writer.
     factory.fail_ = false;
-    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 200, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
     EXPECT_FALSE(controller->startup_video_protect_);
-    EXPECT_TRUE(controller->startup_audio_.empty());
-    EXPECT_TRUE(muxer->current_ == NULL);
-    EXPECT_EQ(0, (int)muxer->segments_->size());
+    EXPECT_TRUE(controller->startup_video_written_);
+    EXPECT_TRUE(muxer->has_written_video());
+    EXPECT_TRUE(muxer->current_ != NULL);
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 400, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
 
-    // A same-address republish arms again and writes a clean first video entry.
+    // Only the recovered entry is listed, with no partial prefix from the failed attempt.
+    ASSERT_EQ(1, (int)muxer->segments_->size());
+    SrsHlsSegment *recovered = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(recovered != NULL);
+    std::string recovered_data = hls_startup_read_file(recovered->fullpath());
+    std::vector<std::vector<uint8_t> > recovered_pmts = hls_startup_pmt_stream_types(recovered_data);
+    ASSERT_GE((int)recovered_pmts.size(), 1);
+    ASSERT_EQ(1, (int)recovered_pmts[0].size());
+    EXPECT_EQ(SrsTsStreamVideoH264, recovered_pmts[0][0]);
+    EXPECT_EQ(0, hls_startup_count_pes(recovered_data, 0x101));
+    EXPECT_EQ(2, hls_startup_count_pes(recovered_data, 0x100));
+    EXPECT_TRUE(hls_startup_has_pcr(recovered_data, 0x100));
+
+    // A same-address republish arms again and writes its own clean first video entry.
     HELPER_ASSERT_SUCCESS(controller->on_publish(&req));
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
     HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
@@ -6080,8 +6140,8 @@ VOID TEST(HlsStartupVideoTest, FailedFirstVideoWriteKeepsWaitWithoutLeaking)
                                                         SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
     HELPER_EXPECT_SUCCESS(controller->on_unpublish());
 
-    ASSERT_EQ(1, (int)muxer->segments_->size());
-    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_EQ(2, (int)muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(1));
     ASSERT_TRUE(seg != NULL);
     std::string data = hls_startup_read_file(seg->fullpath());
     std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
@@ -6096,12 +6156,14 @@ VOID TEST(HlsStartupVideoTest, FailedFirstVideoWriteKeepsWaitWithoutLeaking)
     hls_startup_cleanup(stream);
 }
 
-// An audio-codec change while the wait is armed has no AAC retention to uphold. Fall back to the
-// ordinary path deliberately, and do not leave a half-armed expectation behind.
-VOID TEST(HlsStartupVideoTest, NonAacDuringWaitDisarmsProtection)
+// A real MP3 lead-in may arrive after the video config header but before the first keyframe. The
+// protection must stay armed and must not let the MP3 (or the retained AAC) become a pure-audio
+// first segment. The MP3 frames are dropped while waiting; once decodable video is written, the
+// ordinary codec handling applies again.
+VOID TEST(HlsStartupVideoTest, NonAacDuringWaitKeepsProtection)
 {
     srs_error_t err;
-    const std::string stream = "hls-sv-mp3-fallback";
+    const std::string stream = "hls-sv-mp3-wait";
     hls_startup_cleanup(stream);
 
     MockAppConfig mock_config;
@@ -6117,17 +6179,300 @@ VOID TEST(HlsStartupVideoTest, NonAacDuringWaitDisarmsProtection)
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
     HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
     ASSERT_TRUE(controller->startup_video_protect_);
+
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
     HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 0, 10));
-    ASSERT_FALSE(controller->startup_audio_.empty());
+    size_t retained = controller->startup_audio_.size();
+    size_t retained_bytes = controller->startup_audio_bytes_;
+    ASSERT_TRUE(retained > 0);
 
+    // The MP3 prefix must neither disarm the wait nor reach HLS.
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_mp3(format.get()));
     HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 40, 23, 800, 10));
 
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->startup_audio_active_);
+    EXPECT_EQ((int)retained, (int)controller->startup_audio_.size());
+    EXPECT_EQ((int)retained_bytes, (int)controller->startup_audio_bytes_);
+    EXPECT_FALSE(muxer->current_written_);
+    EXPECT_EQ(0, (int)muxer->segments_->size());
+    EXPECT_NE(SrsAudioCodecIdMP3, muxer->latest_acodec());
+
+    // The first decodable keyframe still starts one AAC+video entry. The retained AAC is written
+    // under its own codec; the dropped MP3 contributes nothing to it.
+    const uint8_t idr[] = {0x65};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 1800, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
     EXPECT_FALSE(controller->startup_video_protect_);
-    EXPECT_FALSE(controller->startup_video_expected_);
-    EXPECT_FALSE(controller->startup_audio_active_);
+    EXPECT_TRUE(controller->startup_video_written_);
+
+    // After valid video, MP3 takes the ordinary audio path again instead of being dropped.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_mp3(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 5, 23, 1900, 10));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    ASSERT_GE((int)muxer->segments_->size(), 1);
+    SrsHlsSegment *first = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(first != NULL);
+    std::string first_data = hls_startup_read_file(first->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(first_data);
+    ASSERT_GE((int)pmts.size(), 1);
+    bool has_aac = false, has_h264 = false;
+    for (size_t i = 0; i < pmts[0].size(); i++) {
+        if (pmts[0][i] == SrsTsStreamAudioAAC) {
+            has_aac = true;
+        }
+        if (pmts[0][i] == SrsTsStreamVideoH264) {
+            has_h264 = true;
+        }
+    }
+    EXPECT_TRUE(has_aac);
+    EXPECT_TRUE(has_h264);
+    EXPECT_GE(hls_startup_count_pes(first_data, 0x101), 1);
+    EXPECT_GE(hls_startup_count_pes(first_data, 0x100), 1);
+    EXPECT_TRUE(hls_startup_has_pcr(first_data, 0x100));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A changed video config while the wait is armed must not mix the old config's retained audio or
+// unlisted temp into the new one. A duplicate config changes nothing.
+VOID TEST(HlsStartupVideoTest, ChangedVideoConfigDiscardsPreChangeWaitData)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-config-change";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+    std::string first_config = controller->startup_video_config_;
+    ASSERT_FALSE(first_config.empty());
+
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 0, 10));
+    size_t retained = controller->startup_audio_.size();
+    ASSERT_TRUE(retained > 0);
+    int sequence_no = muxer->sequence_no();
+
+    // The same config again is a duplicate: the wait and its retained data stay as they are.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_EQ(first_config, controller->startup_video_config_);
+    EXPECT_EQ((int)retained, (int)controller->startup_audio_.size());
+    EXPECT_EQ(sequence_no, muxer->sequence_no());
+
+    // A different but still usable config invalidates the pre-change wait data.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    format->vcodec_->avc_extra_data_[1] = (char)0x4d;
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_NE(first_config, controller->startup_video_config_);
     EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_EQ(0, (int)controller->startup_audio_bytes_);
+    EXPECT_TRUE(controller->startup_audio_active_);
+    EXPECT_TRUE(muxer->current_ != NULL);
+    EXPECT_FALSE(muxer->current_written_);
+
+    // The first entry of the new config must not carry the discarded audio.
+    const uint8_t idr[] = {0x65};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 2000, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 2200, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    ASSERT_EQ(1, (int)muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    std::string data = hls_startup_read_file(seg->fullpath());
+    std::vector<std::vector<uint8_t> > pmts = hls_startup_pmt_stream_types(data);
+    ASSERT_GE((int)pmts.size(), 1);
+    ASSERT_EQ(1, (int)pmts[0].size());
+    EXPECT_EQ(SrsTsStreamVideoH264, pmts[0][0]);
+    EXPECT_EQ(0, hls_startup_count_pes(data, 0x101));
+    EXPECT_TRUE(hls_startup_has_pcr(data, 0x100));
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// A reload or an idle dispose/resume is an internal event of the same publisher, so it keeps the
+// pinned settings, the monotonic start and the once-only timeout. Only the next external publish
+// reads the configuration again.
+VOID TEST(HlsStartupVideoTest, InternalPublishKeepsPinnedEpoch)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-internal-publish";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    mock_config.hls_startup_audio_max_duration_ = 2 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    srs_utime_t pinned_start = controller->startup_publish_start_;
+    std::string pinned_cid = controller->startup_publish_cid_;
+    ASSERT_TRUE(pinned_start > 0);
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 0, 10));
+
+    // The configuration changes while the publisher stays live, and the HLS reloads.
+    mock_config.hls_startup_video_timeout_ = 90 * SRS_UTIME_SECONDS;
+    mock_config.hls_startup_audio_max_duration_ = 500 * SRS_UTIME_MILLISECONDS;
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish(false));
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
+
+    EXPECT_EQ(10 * SRS_UTIME_SECONDS, controller->startup_video_timeout_);
+    EXPECT_EQ(2 * SRS_UTIME_SECONDS, controller->startup_audio_max_duration_);
+    EXPECT_EQ(pinned_start, controller->startup_publish_start_);
+    EXPECT_EQ(pinned_cid, controller->startup_publish_cid_);
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->startup_audio_active_);
+    EXPECT_TRUE(controller->startup_audio_.empty());
+
+    // No packet arrives across the pinned deadline; the timer logs it once.
+    controller->startup_publish_start_ = srs_time_monotonic() - 11 * SRS_UTIME_SECONDS;
+    HELPER_EXPECT_SUCCESS(controller->cycle());
+    EXPECT_TRUE(controller->startup_video_timeout_logged_);
+    EXPECT_TRUE(controller->startup_video_timed_out_);
+    EXPECT_TRUE(controller->startup_video_protect_);
+    srs_utime_t logged_start = controller->startup_publish_start_;
+
+    // Another internal publish keeps the once-only state instead of restarting the alarm.
+    HELPER_ASSERT_SUCCESS(controller->on_unpublish(false));
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
+    EXPECT_EQ(logged_start, controller->startup_publish_start_);
+    EXPECT_TRUE(controller->startup_video_timeout_logged_);
+    EXPECT_TRUE(controller->startup_video_timed_out_);
+    HELPER_EXPECT_SUCCESS(controller->cycle());
+    EXPECT_TRUE(controller->startup_video_timeout_logged_);
+
+    // A late valid keyframe recovers exactly once.
+    const uint8_t idr[] = {0x65};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 5500, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    EXPECT_FALSE(controller->startup_video_protect_);
+    EXPECT_TRUE(controller->startup_video_written_);
+    EXPECT_FALSE(controller->startup_video_timed_out_);
+
+    // The publisher leaves and a following external publish reads the new values.
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req));
+    EXPECT_EQ(90 * SRS_UTIME_SECONDS, controller->startup_video_timeout_);
+    EXPECT_EQ(500 * SRS_UTIME_MILLISECONDS, controller->startup_audio_max_duration_);
+    EXPECT_FALSE(controller->startup_video_protect_);
+    EXPECT_FALSE(controller->startup_video_timeout_logged_);
+    EXPECT_NE(pinned_start, controller->startup_publish_start_);
+
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// Trimming must test every retained message by its own media span, not only the oldest and newest:
+// a timestamp jump can place an out-of-window aggregate between two in-window ones.
+VOID TEST(HlsStartupVideoTest, TrimRemovesOutOfWindowMessageBetweenKeptOnes)
+{
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    controller->startup_video_protect_ = true;
+    controller->startup_audio_max_duration_ = 2 * SRS_UTIME_SECONDS;
+
+    SrsTsMessage *early = hls_startup_make_message(0, 10);
+    early->end_dts_ = 500 * 90;
+    SrsTsMessage *middle = hls_startup_make_message(3000 * 90, 11);
+    middle->end_dts_ = 3500 * 90;
+    SrsTsMessage *late_but_old = hls_startup_make_message(400 * 90, 12);
+    late_but_old->end_dts_ = 900 * 90;
+    controller->startup_audio_.push_back(early);
+    controller->startup_audio_.push_back(middle);
+    controller->startup_audio_.push_back(late_but_old);
+    controller->recompute_startup_audio_tracking();
+
+    // The keyframe at 4s has a 2s window: 0-0.5s and 0.4-0.9s are out, while 3.0-3.5s is in.
+    controller->trim_startup_audio_for_video(4000 * 90);
+
+    ASSERT_EQ(1, (int)controller->startup_audio_.size());
+    EXPECT_EQ(3000 * 90, controller->startup_audio_[0]->dts_);
+    EXPECT_EQ(3500 * 90, controller->startup_audio_[0]->end_dts_);
+    EXPECT_EQ(11, controller->startup_audio_[0]->payload_->length());
+    EXPECT_EQ(11, (int)controller->startup_audio_bytes_);
+    EXPECT_EQ(3000 * 90, controller->startup_audio_min_dts_);
+    EXPECT_EQ(3500 * 90, controller->startup_audio_max_dts_);
+
+    controller->dispose();
+}
+
+// Under protection, zero-sample or bad-DTS frames must not accumulate empty SrsTsMessage objects;
+// only aggregates with payload may be retained. Valid AAC afterwards still works.
+VOID TEST(HlsStartupVideoTest, ProtectionDropsEmptyAacAggregates)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-empty-aac";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    mock_config.hls_startup_video_timeout_ = 10 * SRS_UTIME_SECONDS;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(format.get(), SrsVideoCodecIdAVC));
+    HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
+    ASSERT_TRUE(controller->startup_video_protect_);
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+
+    for (int i = 0; i < 33; i++) {
+        HELPER_ASSERT_SUCCESS(hls_startup_write_empty_aac(controller.get(), format.get(), i * 23));
+    }
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_EQ(0, (int)controller->startup_audio_bytes_);
+    EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+
+    // Consecutive bad DTS values likewise leave no empty message behind.
+    int bad_ts[] = {2300, 100, 900, 10, 10, 450, 20};
+    for (size_t i = 0; i < sizeof(bad_ts) / sizeof(bad_ts[0]); i++) {
+        HELPER_ASSERT_SUCCESS(hls_startup_write_empty_aac(controller.get(), format.get(), bad_ts[i]));
+        EXPECT_TRUE(controller->tsmc_->audio_ == NULL);
+    }
+    EXPECT_TRUE(controller->startup_audio_.empty());
+    EXPECT_EQ(0, (int)controller->startup_audio_bytes_);
+
+    // Real AAC is retained and still merges with the first keyframe.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 33, 23, 1000, 10));
+    ASSERT_FALSE(controller->startup_audio_.empty());
+    const uint8_t idr[] = {0x65};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 1900, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    EXPECT_FALSE(controller->startup_video_protect_);
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish());
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    ASSERT_EQ(1, (int)muxer->segments_->size());
+    SrsHlsSegment *seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(seg != NULL);
+    hls_startup_expect_merged_segment(seg, SrsTsStreamVideoH264);
 
     controller->dispose();
     hls_startup_cleanup(stream);

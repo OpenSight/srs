@@ -1633,11 +1633,15 @@ VOID TEST(ConfigMainTest, CheckConf_hls_startup)
         "vhost v{hls{hls_startup_video_timeout 2x;}}",
         "vhost v{hls{hls_startup_video_timeout nan;}}",
         "vhost v{hls{hls_startup_video_timeout inf;}}",
+        "vhost v{hls{hls_startup_video_timeout -inf;}}",
+        "vhost v{hls{hls_startup_video_timeout 1e300;}}",
+        "vhost v{hls{hls_startup_video_timeout 9223372036854.8;}}",
         "vhost v{hls{hls_startup_video_timeout;}}",
         "vhost v{hls{hls_startup_video_timeout 1{foo on;} }}",
         "vhost v{hls{hls_startup_audio_max_duration -2.0;}}",
         "vhost v{hls{hls_startup_audio_max_duration 1.0s;}}",
         "vhost v{hls{hls_startup_audio_max_duration nan;}}",
+        "vhost v{hls{hls_startup_audio_max_duration 1e300;}}",
         "vhost v{hls{hls_startup_audio_max_duration;}}",
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
@@ -1651,6 +1655,19 @@ VOID TEST(ConfigMainTest, CheckConf_hls_startup)
         MockSrsConfig conf;
         HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{hls_startup_audio_max_duration 0;hls_startup_video_timeout 0;}}"));
         EXPECT_EQ(0, conf.get_hls_startup_audio_max_duration("v"));
+        EXPECT_EQ(0, conf.get_hls_startup_video_timeout("v"));
+    }
+
+    // The microsecond conversion rounds to the nearest value and checks the integer range after
+    // rounding: 0.6us becomes 1us, while 0.4us becomes 0.
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{hls_startup_video_timeout 0.0000006;}}"));
+        EXPECT_EQ(1, conf.get_hls_startup_video_timeout("v"));
+    }
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{hls_startup_video_timeout 0.0000004;}}"));
         EXPECT_EQ(0, conf.get_hls_startup_video_timeout("v"));
     }
 }

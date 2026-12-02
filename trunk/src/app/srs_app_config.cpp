@@ -23,7 +23,6 @@
 #endif
 
 #include <algorithm>
-#include <cmath>
 #include <vector>
 using namespace std;
 
@@ -104,18 +103,33 @@ static bool srs_config_parse_seconds_strict(const std::string &value, srs_utime_
     if (errno == ERANGE || end == value.c_str() || *end != '\0') {
         return false;
     }
-    if (!std::isfinite(seconds) || seconds < 0) {
+    // A NaN is the only value not equal to itself; the infinity cases fall out of the negative
+    // and upper-bound checks. This uses no C++11 <cmath> function, so the C++98 build does not
+    // depend on a libstdc++ extension.
+    if (seconds != seconds || seconds < 0) {
+        return false;
+    }
+
+    // Reject values too large for srs_utime_t before scaling. The conservative decimal bound keeps
+    // every accepted value below 2^63 microseconds even after rounding.
+    if (seconds > 9223372036853.0) {
         return false;
     }
 
     // Do the scaling and range check in long double, so a value just below the int64 limit cannot
     // round up to 2^63 and make the integer conversion undefined.
     long double usecs = (long double)seconds * (long double)SRS_UTIME_SECONDS;
-    if (usecs > (long double)0x7fffffffffffffffLL) {
+    long double rounded = usecs + 0.5L;
+    if (rounded > (long double)0x7fffffffffffffffLL) {
         return false;
     }
 
-    *us = (srs_utime_t)(usecs + 0.5L);
+    srs_utime_t result = (srs_utime_t)rounded;
+    if (result < 0) {
+        return false;
+    }
+
+    *us = result;
     return true;
 }
 #define SRS_OVERWRITE_BY_ENV_DIRECTIVE(key)                                    \

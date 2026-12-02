@@ -152,6 +152,10 @@ public:
     int dispose_count_;
     int on_publish_count_;
     int on_unpublish_count_;
+    // Whether the last controller publish or unpublish came from the publisher itself rather than
+    // from an HLS-internal reload or dispose/resume.
+    bool on_publish_external_;
+    bool on_unpublish_external_;
     int write_audio_count_;
     int write_video_count_;
     int on_sequence_header_count_;
@@ -165,8 +169,8 @@ public:
     virtual ~MockHlsController();
     virtual srs_error_t initialize();
     virtual void dispose();
-    virtual srs_error_t on_publish(ISrsRequest *req);
-    virtual srs_error_t on_unpublish();
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
+    virtual srs_error_t on_unpublish(bool external_publish = true);
     virtual srs_error_t cycle();
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format);
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format);

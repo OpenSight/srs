@@ -233,6 +233,11 @@ public:
     // Whether a segment of this publish is already listed in the playlist. Recovered entries from a
     // previous publish do not count.
     virtual bool has_published_segment() = 0;
+    // Whether video media was actually written into a segment of this publish. A flush that reports
+    // success without an open segment does not count.
+    virtual bool has_written_video() = 0;
+    // Whether a segment is currently open for writing.
+    virtual bool is_segment_open() = 0;
     // Discard the current unlisted segment when it already holds audio written before any video, so
     // it can never be listed as a pure-audio entry, and open a fresh one. Returns whether discarded.
     virtual bool discard_unlisted_audio() = 0;
@@ -430,6 +435,8 @@ public:
     virtual bool is_segment_absolutely_overflow();
     // Whether a segment of this publish is already listed in the playlist.
     virtual bool has_published_segment();
+    // Whether video media was actually written into a segment of this publish.
+    virtual bool has_written_video();
     // Discard the current unlisted audio-only segment and open a fresh one.
     virtual bool discard_unlisted_audio();
 
@@ -667,9 +674,11 @@ public:
 public:
     virtual srs_error_t initialize() = 0;
     virtual void dispose() = 0;
-    // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req) = 0;
-    virtual srs_error_t on_unpublish() = 0;
+    // When publish or unpublish stream. An external publish is the publisher's own publish event:
+    // it owns the publish epoch and pins the per-publish settings. An internal publish is an HLS
+    // reload or a resume after an idle dispose of the same publisher, so it keeps that epoch.
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true) = 0;
+    virtual srs_error_t on_unpublish(bool external_publish = true) = 0;
 
 public:
     // Regular periodic handling, for deadlines that must fire even without new media.
@@ -753,11 +762,15 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // The publish start and stream URL, for the structured timeout and recovery alarms.
     srs_utime_t startup_publish_start_;
     std::string startup_stream_url_;
+    // The trace identifier captured at the external publish. The timer coroutine and the publisher
+    // coroutine have different context ids, so the alarms use the publisher's own id.
+    std::string startup_publish_cid_;
     // Whether this publish has a valid video config header and no listed segment yet, so audio is
     // retained and never published as a pure-audio first segment until a decodable video arrives.
     bool startup_video_protect_;
-    // Whether a supported and valid AVC/HEVC config header established the video expectation.
-    bool startup_video_expected_;
+    // The codec and config bytes of the video sequence header that armed the wait. A different
+    // config while waiting replaces the pre-change retained data instead of mixing both.
+    std::string startup_video_config_;
     // Whether the first-frame deadline alarm was logged once for this publish.
     bool startup_video_timeout_logged_;
     // Whether the deadline passed, so a later keyframe logs its recovery with its media time.
@@ -780,8 +793,8 @@ public:
 
 public:
     // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req);
-    virtual srs_error_t on_unpublish();
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
+    virtual srs_error_t on_unpublish(bool external_publish = true);
     // When get sequence header,
     // must write a #EXT-X-DISCONTINUITY to m3u8.
     // @see: hls-m3u8-draft-pantos-http-live-streaming-12.txt
@@ -809,6 +822,14 @@ SRS_DECLARE_PRIVATE: // clang-format on
     virtual void arm_startup_video();
     // Whether a video config header of this publish may arm the protection.
     virtual bool can_arm_startup_video();
+    // Whether the video packet on this format carries a structurally usable AVC avcC or HEVC hvcC
+    // decoder configuration, not only nonempty extra bytes.
+    virtual bool is_usable_video_config(SrsFormat *format);
+    // The codec and config bytes of a video sequence header, to tell a duplicate from a change.
+    virtual std::string video_config_identity(SrsFormat *format);
+    // Discard the in-progress temporary segment and open a fresh one for later media. Published
+    // history is untouched.
+    virtual void reopen_after_discard();
     // Enforce the first-frame deadline on the monotonic publish clock. Returns true when this call
     // is the one that observed the deadline and discarded the unpublished startup data.
     virtual bool check_startup_video_deadline();
@@ -895,8 +916,8 @@ public:
     // The startup video deadline only applies to TS HLS, so fMP4 has no periodic work.
     virtual srs_error_t cycle();
     // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req);
-    virtual srs_error_t on_unpublish();
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
+    virtual srs_error_t on_unpublish(bool external_publish = true);
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format);
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format);
 
@@ -977,6 +998,10 @@ SRS_DECLARE_PRIVATE: // clang-format on
     srs_error_t do_reload(int *reloading, int *reloaded, int *refreshed);
     // Start the HLS again for the media of a stream disposed while published.
     srs_error_t resume();
+    // Publish or unpublish the controller. An external event is the publisher's own publish;
+    // internal events are a reload or the dispose/resume of the same publisher.
+    srs_error_t publish_controller(bool external_publish);
+    void unpublish_controller(bool external_publish);
 
 public:
     virtual void dispose();

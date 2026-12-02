@@ -1730,6 +1730,8 @@ MockHlsController::MockHlsController()
     dispose_count_ = 0;
     on_publish_count_ = 0;
     on_unpublish_count_ = 0;
+    on_publish_external_ = true;
+    on_unpublish_external_ = true;
     write_audio_count_ = 0;
     write_video_count_ = 0;
     on_sequence_header_count_ = 0;
@@ -1757,15 +1759,17 @@ void MockHlsController::dispose()
     dispose_count_++;
 }
 
-srs_error_t MockHlsController::on_publish(ISrsRequest *req)
+srs_error_t MockHlsController::on_publish(ISrsRequest *req, bool external_publish)
 {
     on_publish_count_++;
+    on_publish_external_ = external_publish;
     return srs_error_copy(on_publish_error_);
 }
 
-srs_error_t MockHlsController::on_unpublish()
+srs_error_t MockHlsController::on_unpublish(bool external_publish)
 {
     on_unpublish_count_++;
+    on_unpublish_external_ = external_publish;
     return srs_error_copy(on_unpublish_error_);
 }
 
@@ -1881,6 +1885,7 @@ VOID TEST(AppHlsTest, HlsReloadTypicalScenario)
     // Verify HLS is enabled
     EXPECT_TRUE(hls->enabled_);
     EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_TRUE(mock_controller->on_publish_external_);
 
     // Trigger async reload
     hls->async_reload();
@@ -1890,9 +1895,12 @@ VOID TEST(AppHlsTest, HlsReloadTypicalScenario)
     HELPER_EXPECT_SUCCESS(hls->reload());
 
     // Verify the reload behavior:
-    // 1. Controller should be unpublished and republished
+    // 1. Controller should be unpublished and republished as an internal event of the same
+    // publisher, so its startup epoch and pinned settings are kept.
     EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
     EXPECT_EQ(2, mock_controller->on_publish_count_); // Once from initial on_publish, once from reload
+    EXPECT_FALSE(mock_controller->on_publish_external_);
 
     // 2. Hub should request sequence header
     EXPECT_EQ(1, mock_hub.on_hls_request_sh_count_);
@@ -1939,10 +1947,46 @@ VOID TEST(AppHlsTest, HlsCycleRunsControllerWhenDisposeDisabled)
     HELPER_EXPECT_SUCCESS(hls->cycle());
     EXPECT_EQ(1, mock_controller->cycle_count_);
 
-    // A disabled HLS publication does not ask the controller for periodic work.
+    // Periodic work continues while the HLS is off: an idle dispose keeps the publisher's startup
+    // deadline running, and the controller decides from its own state whether anything is due.
     hls->enabled_ = false;
     HELPER_EXPECT_SUCCESS(hls->cycle());
+    EXPECT_EQ(2, mock_controller->cycle_count_);
+
+    hls->on_unpublish();
+}
+
+// A pending reload must not pause the controller's periodic work: the first-frame deadline has to
+// fire from the timer even when no media arrives to trigger the reload.
+VOID TEST(AppHlsTest, HlsCycleRunsControllerDuringPendingReload)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+    ASSERT_EQ(0, mock_config->get_hls_dispose("test.vhost"));
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    hls->async_reload();
+    ASSERT_TRUE(hls->async_reload_);
+
+    HELPER_EXPECT_SUCCESS(hls->cycle());
     EXPECT_EQ(1, mock_controller->cycle_count_);
+
+    // The reload is still pending and no controller publish happened yet.
+    EXPECT_TRUE(hls->async_reload_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
 
     hls->on_unpublish();
 }
@@ -2159,6 +2203,7 @@ VOID TEST(HlsTest, DisposedIdlePublisherResumesOnMedia)
     hls->controller_ = mock_controller;
 
     HELPER_EXPECT_SUCCESS(hls->on_publish());
+    EXPECT_TRUE(mock_controller->on_publish_external_);
 
     // The publisher sends nothing past hls_dispose, and the cycle disposes
     // its HLS.
@@ -2166,6 +2211,7 @@ VOID TEST(HlsTest, DisposedIdlePublisherResumesOnMedia)
     HELPER_EXPECT_SUCCESS(hls->cycle());
     EXPECT_FALSE(hls->enabled_);
     EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
     EXPECT_EQ(1, mock_controller->dispose_count_);
 
     SrsUniquePtr<SrsFormat> format(new SrsFormat());
@@ -2176,6 +2222,7 @@ VOID TEST(HlsTest, DisposedIdlePublisherResumesOnMedia)
     HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
     EXPECT_TRUE(hls->enabled_);
     EXPECT_EQ(2, mock_controller->on_publish_count_);
+    EXPECT_FALSE(mock_controller->on_publish_external_);
     EXPECT_EQ(1, mock_hub.on_hls_request_sh_count_);
     EXPECT_EQ(1, mock_controller->write_video_count_);
 
