@@ -683,10 +683,14 @@ public:
     // As an idle dispose may have suspended the HLS and left enabled false, a true external
     // disconnect still ends this publisher's epoch without repeating media teardown or dispose.
     virtual void on_external_disconnect() = 0;
-    // Keep the publish start and context id of a deferred external publish that a later idle cycle
-    // starts. The shared publish path has no way to know when the source accepted it, so it passes
-    // those values here after the epoch started. Controllers without a timed publish epoch ignore it.
-    virtual void use_pending_publish_epoch(srs_utime_t start, std::string cid) {}
+    // Keep the publish start, context id and startup settings of a deferred external publish that
+    // the periodic cycle or a media callback starts later. The shared publish path has no way to
+    // know when the source accepted it, so it passes those values here after the epoch started.
+    // Controllers without a timed publish epoch ignore it.
+    virtual void use_pending_publish_epoch(srs_utime_t start, std::string cid, srs_utime_t audio_max_duration,
+                                           srs_utime_t video_timeout)
+    {
+    }
 
 public:
     // Regular periodic handling, for deadlines that must fire even without new media.
@@ -805,8 +809,10 @@ public:
     virtual srs_error_t on_unpublish(bool external_publish = true);
     // End the epoch of an external disconnect after an idle dispose suspended the HLS.
     virtual void on_external_disconnect();
-    // Adopt the accepted publish's own monotonic start and publisher id for the timed epoch.
-    virtual void use_pending_publish_epoch(srs_utime_t start, std::string cid);
+    // Adopt the accepted publish's own monotonic start, publisher id and startup settings for the
+    // timed epoch.
+    virtual void use_pending_publish_epoch(srs_utime_t start, std::string cid, srs_utime_t audio_max_duration,
+                                           srs_utime_t video_timeout);
     // When get sequence header,
     // must write a #EXT-X-DISCONTINUITY to m3u8.
     // @see: hls-m3u8-draft-pantos-http-live-streaming-12.txt
@@ -999,11 +1005,13 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // publisher's own unpublish completed, but HLS must start it only after that internal work
     // returns and give it its own epoch. A pending publisher that leaves before then is cancelled.
     bool pending_publish_;
-    // The monotonic start and publisher context id recorded when the source accepted that pending
-    // external publish. Its epoch keeps the publisher's own clock and alarms even when an idle cycle
-    // starts it later without any new media.
+    // The monotonic start, publisher context id and startup settings recorded when the source
+    // accepted that pending external publish. Its epoch keeps the publisher's own clock, alarms and
+    // pinned configuration even when a later cycle starts it after the global config changed.
     srs_utime_t pending_publish_start_;
     std::string pending_publish_cid_;
+    srs_utime_t pending_publish_audio_max_duration_;
+    srs_utime_t pending_publish_video_timeout_;
     // Whether the muxer is being disposed after an internal teardown. Media during the disposal must
     // not start a pending publish against the muxer that is going away.
     bool disposing_;

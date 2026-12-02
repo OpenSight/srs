@@ -2520,6 +2520,60 @@ VOID TEST(HlsTest, PendingNewPublishLeavingBeforeStartIsForgotten)
     hls->on_unpublish();
 }
 
+// A failure while the periodic cycle starts an accepted pending publisher must not escape the
+// cycle: the hourglass runs every source's deadlines and cleanup, so one broken HLS start cannot
+// abort them. The error is logged and freed once, and the cycle still runs its regular work.
+VOID TEST(HlsTest, PendingStartFailureDoesNotAbortCycle)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+    mock_config->hls_dispose_ = 1 * SRS_UTIME_SECONDS;
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    hls->last_update_time_ = 1;
+
+    // Accept the replacement during the old idle teardown, leaving a pending start.
+    mock_controller->reenter_handoff_hls_ = hls.get();
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+    ASSERT_TRUE(hls->pending_publish_);
+    ASSERT_EQ(1, mock_controller->on_publish_count_);
+    int cycle_count = mock_controller->cycle_count_;
+
+    // The periodic start now fails, as a failed TS open would. The cycle must still return success
+    // and run the regular controller work for this and every other source.
+    mock_controller->set_on_publish_error(srs_error_new(ERROR_HLS_OPEN_FAILED, "mock pending start failed"));
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+
+    EXPECT_FALSE(hls->pending_publish_);
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_EQ(2, mock_controller->on_publish_count_);
+    EXPECT_TRUE(mock_controller->on_publish_external_);
+    EXPECT_EQ(cycle_count + 1, mock_controller->cycle_count_);
+    EXPECT_EQ(0, mock_hub.on_hls_request_sh_count_);
+
+    // The failed start is not retried on later cycles, and the publisher that never got an epoch is
+    // not resurrected.
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+    EXPECT_EQ(2, mock_controller->on_publish_count_);
+    EXPECT_EQ(cycle_count + 2, mock_controller->cycle_count_);
+
+    hls->on_unpublish();
+    hls->dispose();
+}
+
 // The internal reload shares the same gate: its unpublish(false) can yield while the old publisher
 // leaves and a new one is accepted. The reload must not republish the old epoch; it starts the
 // accepted publisher with a fresh epoch, without waiting for later media.

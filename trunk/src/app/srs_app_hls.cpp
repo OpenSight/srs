@@ -3513,10 +3513,11 @@ void SrsHlsController::on_external_disconnect()
     reset_startup_video();
 }
 
-void SrsHlsController::use_pending_publish_epoch(srs_utime_t start, std::string cid)
+void SrsHlsController::use_pending_publish_epoch(srs_utime_t start, std::string cid, srs_utime_t audio_max_duration,
+                                                 srs_utime_t video_timeout)
 {
     // The accepted publish's settings were pinned when the source took it; its deadline must run
-    // from that moment, not from the later idle cycle or media callback that starts the epoch.
+    // from that moment and use those settings, not the later cycle's or a reloaded global config.
     if (start <= 0) {
         return;
     }
@@ -3525,6 +3526,8 @@ void SrsHlsController::use_pending_publish_epoch(srs_utime_t start, std::string 
     if (!cid.empty()) {
         startup_publish_cid_ = cid;
     }
+    startup_audio_max_duration_ = audio_max_duration;
+    startup_video_timeout_ = video_timeout;
 }
 
 // LCOV_EXCL_START
@@ -4292,6 +4295,8 @@ SrsHls::SrsHls()
     pending_publish_ = false;
     pending_publish_start_ = 0;
     pending_publish_cid_ = "";
+    pending_publish_audio_max_duration_ = 0;
+    pending_publish_video_timeout_ = 0;
     disposing_ = false;
     async_reload_ = reloading_ = false;
     last_update_time_ = 0;
@@ -4428,8 +4433,14 @@ srs_error_t SrsHls::cycle()
     // now, even when it sent no further media, so replaying its cached sequence headers arms the
     // first-frame deadline and this periodic work can enforce it. A reload or another teardown still
     // owning the controller leaves the pending start to its own completion.
+    //
+    // The source already accepted this publisher, so a failure here must not abort the periodic
+    // cycle: the hourglass that drives every source would stop its own deadlines and cleanup. Report
+    // the failure once and continue this cycle for all other streams.
     if (pending_publish_ && (err = start_pending_publish()) != srs_success) {
-        return srs_error_wrap(err, "hls: start pending publish");
+        srs_warn("hls: ignore start pending publish failed %s", srs_error_desc(err).c_str());
+        srs_freep(err);
+        err = srs_success;
     }
 
     // Regular periodic work of the controller, such as the startup video deadline, must run even
@@ -4501,13 +4512,17 @@ srs_error_t SrsHls::start_pending_publish()
     }
 
     // Consume it before publish, so media replayed for the sequence headers cannot start a second
-    // epoch. Keep the start and context id recorded at acceptance: this epoch belongs to that
-    // publish even when an idle cycle starts it later.
+    // epoch. Keep the start, context id and startup settings recorded at acceptance: this epoch
+    // belongs to that publish even when an idle cycle starts it after a config reload.
     pending_publish_ = false;
     srs_utime_t publish_start = pending_publish_start_;
     std::string publish_cid = pending_publish_cid_;
+    srs_utime_t audio_max_duration = pending_publish_audio_max_duration_;
+    srs_utime_t video_timeout = pending_publish_video_timeout_;
     pending_publish_start_ = 0;
     pending_publish_cid_ = "";
+    pending_publish_audio_max_duration_ = 0;
+    pending_publish_video_timeout_ = 0;
 
     // This is a true new external publish, not the reload or resume of the publisher that left.
     if ((err = publish_controller(true)) != srs_success) {
@@ -4519,10 +4534,11 @@ srs_error_t SrsHls::start_pending_publish()
         return err;
     }
 
-    // publish_controller stamps the epoch with the moment it ran; restore the accepted publisher's
-    // own start and id before its cached sequence header arms the timed protection.
+    // publish_controller stamps the epoch with the moment it ran and reads the current config;
+    // restore the accepted publisher's own start, id and settings before its cached sequence header
+    // arms the timed protection.
     if (controller_) {
-        controller_->use_pending_publish_epoch(publish_start, publish_cid);
+        controller_->use_pending_publish_epoch(publish_start, publish_cid, audio_max_duration, video_timeout);
     }
 
     // The new publisher may have sent its sequence header while the old teardown still owned HLS,
@@ -4592,6 +4608,10 @@ srs_error_t SrsHls::publish_controller(bool external_publish)
         pending_publish_ = true;
         pending_publish_start_ = srs_time_monotonic();
         pending_publish_cid_ = _srs_context->get_id().c_str();
+        // Pin the startup settings with the epoch, not when the later cycle starts it, so a config
+        // reload during the handoff cannot change what this accepted publish promised.
+        pending_publish_audio_max_duration_ = config_->get_hls_startup_audio_max_duration(req_->vhost_);
+        pending_publish_video_timeout_ = config_->get_hls_startup_video_timeout(req_->vhost_);
         return err;
     }
 
@@ -4652,6 +4672,8 @@ void SrsHls::unpublish_controller(bool external_publish)
         pending_publish_ = false;
         pending_publish_start_ = 0;
         pending_publish_cid_ = "";
+        pending_publish_audio_max_duration_ = 0;
+        pending_publish_video_timeout_ = 0;
         return;
     }
 
@@ -4706,9 +4728,9 @@ srs_error_t SrsHls::on_audio(SrsMediaPacket *shared_audio, SrsFormat *format)
 {
     srs_error_t err = srs_success;
 
-    // Media from an accepted new publisher starts its own epoch once the old teardown and disposal
-    // returned. Media that arrives earlier is dropped and only its cached sequence headers are
-    // replayed later, because the old epoch still owns the controller.
+    // An accepted new publisher starts its own epoch once the old teardown and disposal returned,
+    // either here or from the periodic cycle. Media that arrives earlier is dropped and only its
+    // cached sequence headers are replayed later, because the old epoch still owns the controller.
     if (pending_publish_ && (err = start_pending_publish()) != srs_success) {
         return srs_error_wrap(err, "hls: start pending publish");
     }
@@ -4764,9 +4786,9 @@ srs_error_t SrsHls::on_video(SrsMediaPacket *shared_video, SrsFormat *format)
 {
     srs_error_t err = srs_success;
 
-    // Media from an accepted new publisher starts its own epoch once the old teardown and disposal
-    // returned. Media that arrives earlier is dropped and only its cached sequence headers are
-    // replayed later, because the old epoch still owns the controller.
+    // An accepted new publisher starts its own epoch once the old teardown and disposal returned,
+    // either here or from the periodic cycle. Media that arrives earlier is dropped and only its
+    // cached sequence headers are replayed later, because the old epoch still owns the controller.
     if (pending_publish_ && (err = start_pending_publish()) != srs_success) {
         return srs_error_wrap(err, "hls: start pending publish");
     }

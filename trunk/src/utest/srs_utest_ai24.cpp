@@ -7128,11 +7128,10 @@ public:
         // The old publisher leaves, and the replacement is accepted while HLS still owns the old
         // teardown. This publisher's cached sequence header is all it ever sends.
         hls->on_unpublish();
-        SrsContextId saved = _srs_context->get_id();
+        SrsContextRestore(_srs_context->get_id());
         _srs_context->set_id(SrsContextId().set_value(replacement_cid_));
         srs_error_t publish_err = hls->on_publish();
         srs_error_t sh_err = hls->on_video(handoff_sh_packet_, handoff_sh_format_);
-        _srs_context->set_id(saved);
 
         if (publish_err != srs_success) {
             srs_freep(sh_err);
@@ -7176,6 +7175,7 @@ VOID TEST(HlsStartupVideoTest, PendingPublishWithoutMediaTimesOutFromAcceptedSta
     SrsUniquePtr<MockPendingPublishConfig> mock_config(new MockPendingPublishConfig());
     mock_config->hls_dispose_ = 1 * SRS_UTIME_SECONDS;
     mock_config->hls_startup_video_timeout_ = 1 * SRS_UTIME_SECONDS;
+    mock_config->hls_startup_audio_max_duration_ = 3 * SRS_UTIME_SECONDS;
 
     SrsUniquePtr<SrsHls> hls(new SrsHls());
     hls->config_ = mock_config.get();
@@ -7205,10 +7205,11 @@ VOID TEST(HlsStartupVideoTest, PendingPublishWithoutMediaTimesOutFromAcceptedSta
     hub.replay_packet_ = sh_packet.get();
     hub.replay_format_ = sh_format.get();
 
-    SrsContextId saved_cid = _srs_context->get_id();
-    _srs_context->set_id(SrsContextId().set_value("pending-initial-cid"));
-    HELPER_ASSERT_SUCCESS(hls->on_publish());
-    _srs_context->set_id(saved_cid);
+    {
+        SrsContextRestore(_srs_context->get_id());
+        _srs_context->set_id(SrsContextId().set_value("pending-initial-cid"));
+        HELPER_ASSERT_SUCCESS(hls->on_publish());
+    }
     ASSERT_EQ(1, controller->external_publish_count_);
 
     // The idle teardown accepts the replacement and receives its cached header, which is dropped
@@ -7223,14 +7224,19 @@ VOID TEST(HlsStartupVideoTest, PendingPublishWithoutMediaTimesOutFromAcceptedSta
     EXPECT_FALSE(hls->external_disconnect_pending_);
     EXPECT_TRUE(hls->pending_publish_start_ > 0);
     EXPECT_EQ("pending-replacement-cid", hls->pending_publish_cid_);
+    EXPECT_EQ(3 * SRS_UTIME_SECONDS, hls->pending_publish_audio_max_duration_);
+    EXPECT_EQ(1 * SRS_UTIME_SECONDS, hls->pending_publish_video_timeout_);
     EXPECT_EQ(1, controller->external_publish_count_);
     EXPECT_EQ(0, hub.on_hls_request_sh_count_);
     EXPECT_FALSE(controller->startup_video_protect_);
 
     // Age the accepted start so the cycle below observes the deadline deterministically. The point
-    // is that the epoch uses this recorded start, not the moment the later cycle runs.
+    // is that the epoch uses this recorded start, not the moment the later cycle runs. A reload
+    // during the handoff likewise must not replace the settings pinned at acceptance.
     srs_utime_t accepted_start = srs_time_monotonic() - 2 * SRS_UTIME_SECONDS;
     hls->pending_publish_start_ = accepted_start;
+    mock_config->hls_startup_audio_max_duration_ = 90 * SRS_UTIME_SECONDS;
+    mock_config->hls_startup_video_timeout_ = 90 * SRS_UTIME_SECONDS;
 
     // The next cycle starts the pending epoch with no media at all, replays the cached header, and
     // the same periodic work enforces the timeout against the accepted start.
@@ -7246,6 +7252,8 @@ VOID TEST(HlsStartupVideoTest, PendingPublishWithoutMediaTimesOutFromAcceptedSta
     EXPECT_FALSE(controller->startup_video_written_);
     EXPECT_EQ(accepted_start, controller->startup_publish_start_);
     EXPECT_EQ("pending-replacement-cid", controller->startup_publish_cid_);
+    EXPECT_EQ(3 * SRS_UTIME_SECONDS, controller->startup_audio_max_duration_);
+    EXPECT_EQ(1 * SRS_UTIME_SECONDS, controller->startup_video_timeout_);
     EXPECT_TRUE(controller->startup_video_timeout_logged_);
     EXPECT_TRUE(controller->startup_video_timed_out_);
 
