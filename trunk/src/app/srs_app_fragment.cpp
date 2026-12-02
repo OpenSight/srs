@@ -287,6 +287,39 @@ void SrsFragmentWindow::clear_expired(bool delete_files)
 
     expired_fragments_.clear();
 }
+
+bool SrsFragmentWindow::remove(ISrsFragment *fragment)
+{
+    // A fragment may have been moved to the expired queue by shrink; either way it must leave the
+    // window before the caller frees it, or the window would keep a dangling pointer.
+    std::vector<ISrsFragment *>::iterator it;
+    for (it = fragments_.begin(); it != fragments_.end(); ++it) {
+        if (*it == fragment) {
+            fragments_.erase(it);
+            return true;
+        }
+    }
+    for (it = expired_fragments_.begin(); it != expired_fragments_.end(); ++it) {
+        if (*it == fragment) {
+            expired_fragments_.erase(it);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void SrsFragmentWindow::restore_expired()
+{
+    if (expired_fragments_.empty()) {
+        return;
+    }
+
+    // shrink() moved an in-order prefix of fragments_ to the expired queue; put that prefix back in
+    // front so the window is exactly as it was before the failed refresh.
+    fragments_.insert(fragments_.begin(), expired_fragments_.begin(), expired_fragments_.end());
+    expired_fragments_.clear();
+}
 // LCOV_EXCL_STOP
 
 srs_utime_t SrsFragmentWindow::max_duration()

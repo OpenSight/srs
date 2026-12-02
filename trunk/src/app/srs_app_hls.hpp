@@ -988,6 +988,14 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // Whether the controller epoch of that disconnect still needs to be released by the in-flight
     // internal teardown. It is cleared exactly once, by that teardown or by a later external call.
     bool external_disconnect_pending_;
+    // Whether a true external publish was accepted while the previous publisher's teardown or
+    // muxer disposal still owned the controller. The source can accept it because the previous
+    // publisher's own unpublish completed, but HLS must start it only after that internal work
+    // returns and give it its own epoch. A pending publisher that leaves before then is cancelled.
+    bool pending_publish_;
+    // Whether the muxer is being disposed after an internal teardown. Media during the disposal must
+    // not start a pending publish against the muxer that is going away.
+    bool disposing_;
     // Whether requires HLS to do reload asynchronously.
     bool async_reload_;
     bool reloading_;
@@ -1013,6 +1021,9 @@ SRS_DECLARE_PRIVATE: // clang-format on
     srs_error_t do_reload(int *reloading, int *reloaded, int *refreshed);
     // Start the HLS again for the media of a stream disposed while published.
     srs_error_t resume();
+    // Start an accepted external publish that waited for the old epoch's teardown or disposal to
+    // finish. It starts a fresh epoch and replays the new publisher's cached sequence headers.
+    srs_error_t start_pending_publish();
     // Publish or unpublish the controller. An external event is the publisher's own publish;
     // internal events are a reload or the dispose/resume of the same publisher.
     srs_error_t publish_controller(bool external_publish);

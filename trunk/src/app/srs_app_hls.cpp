@@ -2229,6 +2229,10 @@ srs_error_t SrsHlsMuxer::do_segment_close(bool keep_short)
         return err;
     }
 
+    // The new entry may carry the track-set change of this publication. Remember the last listed
+    // entry's value so a failed playlist write can put it back when the new entry is rolled back.
+    bool previous_last_segment_audio_only = last_segment_audio_only_;
+
     if ((err = do_segment_close2(keep_short)) != srs_success) {
         return srs_error_wrap(err, "hls: do segment close");
     }
@@ -2236,6 +2240,7 @@ srs_error_t SrsHlsMuxer::do_segment_close(bool keep_short)
     // do_segment_close2 appends a finalized segment and clears current_; a dropped segment stays
     // current_ until segment_close frees it.
     bool appended = (current_ == NULL);
+    SrsHlsSegment *closed = appended ? dynamic_cast<SrsHlsSegment *>(segments_->at(segments_->size() - 1)) : NULL;
 
     // shrink the segments.
     segments_->shrink(hls_window_);
@@ -2243,17 +2248,55 @@ srs_error_t SrsHlsMuxer::do_segment_close(bool keep_short)
     // refresh the m3u8, donot contains the removed ts
     err = refresh_m3u8();
 
+    // check ret of refresh m3u8
+    if (err != srs_success) {
+        srs_error_t refresh_err = srs_error_wrap(err, "hls: refresh m3u8");
+
+        // The entry is listed only after the playlist write succeeded. A failed refresh leaves a
+        // segment that was never listed, so remove it entirely: a later recovered playlist must not
+        // list it, its file must not leak, and its sequence number is reused so the next entry stays
+        // adjacent to the last listed one. Previously listed entries and their files are untouched.
+        if (closed && segments_->remove(closed)) {
+            srs_error_t unlink_err = closed->unlink_file();
+            if (unlink_err != srs_success) {
+                srs_warn("ignore unlink unlisted ts failed %s", srs_error_desc(unlink_err).c_str());
+                srs_freep(unlink_err);
+            }
+            srs_freep(closed);
+            sequence_no_--;
+            last_segment_audio_only_ = previous_last_segment_audio_only;
+        }
+
+        // The previous playlist is still on disk and still references every entry this shrink moved
+        // out of the window. Restore that prefix and keep its files; the next successful refresh
+        // replaces the playlist and only then may those expired entries be removed.
+        segments_->restore_expired();
+        return refresh_err;
+    }
+
+    // The new entry is listed only if shrink kept it in the window. Deliver its async hooks only
+    // now, so an entry that never reached the playlist, and whose sequence number may be reused,
+    // is never announced as published.
+    bool listed = closed && segments_->size() > 0 && segments_->at(segments_->size() - 1) == closed;
+    if (listed && (err = async_->execute(new SrsDvrAsyncCallOnHls(
+                                _srs_context->get_id(), req_, closed->fullpath(), closed->uri_, m3u8_, m3u8_url_,
+                                closed->sequence_no_, closed->duration()))) != srs_success) {
+        segments_->clear_expired(hls_cleanup_);
+        published_in_publish_ = true;
+        return srs_error_wrap(err, "segment close");
+    }
+    if (listed && (err = async_->execute(new SrsDvrAsyncCallOnHlsNotify(_srs_context->get_id(), req_, closed->uri_))) !=
+                      srs_success) {
+        segments_->clear_expired(hls_cleanup_);
+        published_in_publish_ = true;
+        return srs_error_wrap(err, "segment close");
+    }
+
     // remove the ts file.
     segments_->clear_expired(hls_cleanup_);
 
-    // check ret of refresh m3u8
-    if (err != srs_success) {
-        return srs_error_wrap(err, "hls: refresh m3u8");
-    }
-
-    // The entry is listed only after the playlist write succeeded. A failed refresh leaves a
-    // segment that was never listed, so an internal restart must not treat it as published history.
-    if (appended) {
+    // The entry is listed only after the playlist write succeeded.
+    if (listed) {
         published_in_publish_ = true;
     }
 
@@ -2305,17 +2348,6 @@ srs_error_t SrsHlsMuxer::do_segment_close2(bool keep_short)
         // rename from tmp to real path
         if ((err = current_->rename()) != srs_success) {
             return srs_error_wrap(err, "rename");
-        }
-
-        // use async to call the http hooks, for it will cause thread switch.
-        if ((err = async_->execute(new SrsDvrAsyncCallOnHls(_srs_context->get_id(), req_, current_->fullpath(),
-                                                            current_->uri_, m3u8_, m3u8_url_, current_->sequence_no_, current_->duration()))) != srs_success) {
-            return srs_error_wrap(err, "segment close");
-        }
-
-        // use async to call the http hooks, for it will cause thread switch.
-        if ((err = async_->execute(new SrsDvrAsyncCallOnHlsNotify(_srs_context->get_id(), req_, current_->uri_))) != srs_success) {
-            return srs_error_wrap(err, "segment close");
         }
 
         // Remember the track set of the last published entry, so the first video-bearing segment after an audio-only
@@ -4236,6 +4268,8 @@ SrsHls::SrsHls()
     suspended_ = false;
     external_disconnect_ = false;
     external_disconnect_pending_ = false;
+    pending_publish_ = false;
+    disposing_ = false;
     async_reload_ = reloading_ = false;
     last_update_time_ = 0;
 
@@ -4288,6 +4322,24 @@ srs_error_t SrsHls::do_reload(int *reloading, int *reloaded, int *refreshed)
     *reloading = 1;
 
     unpublish_controller(false);
+
+    // A true disconnect and a new publish may have interleaved with that internal teardown: the
+    // source accepts the new publisher as soon as its predecessor's unpublish completed. Do not
+    // publish the old epoch again for the publisher that left. Start the accepted new publisher
+    // with its own fresh epoch, or leave HLS off when there is none.
+    if (pending_publish_ || external_disconnect_) {
+        reloading_ = false;
+        async_reload_ = false;
+
+        if (pending_publish_ && (err = start_pending_publish()) != srs_success) {
+            return srs_error_wrap(err, "hls pending publish failed");
+        }
+
+        *reloaded = 1;
+        *refreshed = 1;
+        return err;
+    }
+
     if ((err = publish_controller(false)) != srs_success) {
         return srs_error_wrap(err, "hls publish failed");
     }
@@ -4324,7 +4376,12 @@ void SrsHls::dispose()
     }
 
     // Always dispose files when hls_dispose timeout occurs, even if already unpublished.
+    // A pending new publish must not start while the old muxer is being disposed, but it also must
+    // not block here: its first media starts it after this disposal returns.
+    bool restoring = disposing_;
+    disposing_ = true;
     controller_->dispose();
+    disposing_ = restoring;
 }
 // LCOV_EXCL_STOP
 
@@ -4402,6 +4459,40 @@ srs_error_t SrsHls::resume()
     return err;
 }
 
+srs_error_t SrsHls::start_pending_publish()
+{
+    srs_error_t err = srs_success;
+
+    // The source already accepted this publisher when the old one left; wait until the old
+    // epoch's teardown and muxer disposal have returned before starting anything against HLS.
+    if (!pending_publish_ || enabled_ || unpublishing_ || disposing_ || external_disconnect_pending_) {
+        return err;
+    }
+
+    // Consume it before publish, so media replayed for the sequence headers cannot start a second
+    // epoch.
+    pending_publish_ = false;
+
+    // This is a true new external publish, not the reload or resume of the publisher that left.
+    if ((err = publish_controller(true)) != srs_success) {
+        return srs_error_wrap(err, "hls: start pending publish");
+    }
+
+    // publish_controller declines when HLS is disabled for this vhost; there is nothing to feed.
+    if (!enabled_) {
+        return err;
+    }
+
+    // The new publisher may have sent its sequence header while the old teardown still owned HLS,
+    // where the media was dropped. Replay the cached headers of this publisher for its fresh
+    // epoch, exactly as a resume feeds them for the same publisher.
+    if (hub_ && (err = hub_->on_hls_request_sh()) != srs_success) {
+        return srs_error_wrap(err, "hls: pending request sh");
+    }
+
+    return err;
+}
+
 srs_utime_t SrsHls::cleanup_delay()
 {
     // We use larger timeout to cleanup the HLS, after disposed it if required.
@@ -4451,8 +4542,23 @@ srs_error_t SrsHls::publish_controller(bool external_publish)
     last_update_time_ = srs_time_now_cached();
     suspended_ = false;
 
+    // A true external publish can be accepted by the source while the old publisher's internal
+    // teardown or muxer disposal still owns the controller. It must not start here, and must not
+    // touch the epoch that the in-flight teardown still owns. Record it, return success so the
+    // shared source publish is not blocked, and start it after that work returns.
+    if (external_publish && (unpublishing_ || disposing_)) {
+        pending_publish_ = true;
+        return err;
+    }
+
     // support multiple publish.
     if (enabled_) {
+        return err;
+    }
+
+    // An internal publish resumes the epoch of the publisher that is still here. When that publisher
+    // left, or a new one waits for its own epoch, there is no old epoch to resume.
+    if (!external_publish && (external_disconnect_ || pending_publish_)) {
         return err;
     }
 
@@ -4494,6 +4600,14 @@ void SrsHls::unpublish_controller(bool external_publish)
 
     // The stream is unpublished, so no media resumes a suspended HLS.
     suspended_ = false;
+
+    // An accepted new publisher can leave before its fresh epoch starts. Its publish did not create
+    // an epoch, so only forget it: do not tear the old epoch down again, replay the old sequence
+    // headers, or resume it.
+    if (external_publish && pending_publish_) {
+        pending_publish_ = false;
+        return;
+    }
 
     // A true external disconnect can arrive while the internal idle dispose is yielding inside
     // on_unpublish(false), in the async worker stop/join. Record it before returning: the in-flight
@@ -4546,6 +4660,13 @@ srs_error_t SrsHls::on_audio(SrsMediaPacket *shared_audio, SrsFormat *format)
 {
     srs_error_t err = srs_success;
 
+    // Media from an accepted new publisher starts its own epoch once the old teardown and disposal
+    // returned. Media that arrives earlier is dropped and only its cached sequence headers are
+    // replayed later, because the old epoch still owns the controller.
+    if (pending_publish_ && (err = start_pending_publish()) != srs_success) {
+        return srs_error_wrap(err, "hls: start pending publish");
+    }
+
     if (suspended_ && (err = resume()) != srs_success) {
         return srs_error_wrap(err, "hls: resume");
     }
@@ -4596,6 +4717,13 @@ srs_error_t SrsHls::on_audio(SrsMediaPacket *shared_audio, SrsFormat *format)
 srs_error_t SrsHls::on_video(SrsMediaPacket *shared_video, SrsFormat *format)
 {
     srs_error_t err = srs_success;
+
+    // Media from an accepted new publisher starts its own epoch once the old teardown and disposal
+    // returned. Media that arrives earlier is dropped and only its cached sequence headers are
+    // replayed later, because the old epoch still owns the controller.
+    if (pending_publish_ && (err = start_pending_publish()) != srs_success) {
+        return srs_error_wrap(err, "hls: start pending publish");
+    }
 
     if (suspended_ && (err = resume()) != srs_success) {
         return srs_error_wrap(err, "hls: resume");

@@ -154,6 +154,13 @@ public:
     virtual void shrink(srs_utime_t window);
     // Clear the expired fragments.
     virtual void clear_expired(bool delete_files);
+    // Remove a fragment from the window without freeing or unlinking it, so the caller can roll
+    // back an entry that was never delivered. Returns false when the fragment is not in the window.
+    bool remove(ISrsFragment *fragment);
+    // Put the fragments that shrink() expired back at the front of the window, without deleting
+    // their files. A failed playlist refresh leaves the previous playlist on disk still referencing
+    // them, so they remain valid until the next successful refresh replaces it.
+    void restore_expired();
     // Get the max duration in srs_utime_t of all fragments.
     virtual srs_utime_t max_duration();
 

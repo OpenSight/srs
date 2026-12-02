@@ -1732,6 +1732,8 @@ MockHlsController::MockHlsController()
     on_unpublish_count_ = 0;
     on_external_disconnect_count_ = 0;
     reenter_unpublish_hls_ = NULL;
+    reenter_handoff_hls_ = NULL;
+    reenter_handoff_pending_unpublish_ = false;
     on_publish_external_ = true;
     on_unpublish_external_ = true;
     write_audio_count_ = 0;
@@ -1780,6 +1782,19 @@ srs_error_t MockHlsController::on_unpublish(bool external_publish)
         SrsHls *hls = reenter_unpublish_hls_;
         reenter_unpublish_hls_ = NULL;
         hls->on_unpublish();
+    }
+
+    // Model the full handoff while this internal teardown is yielding: the old publisher leaves,
+    // its source unpublish completes, and a new publisher at the same URL is accepted. The new
+    // publisher may also leave before this teardown returns.
+    if (!external_publish && reenter_handoff_hls_) {
+        SrsHls *hls = reenter_handoff_hls_;
+        reenter_handoff_hls_ = NULL;
+        hls->on_unpublish();
+        hls->on_publish();
+        if (reenter_handoff_pending_unpublish_) {
+            hls->on_unpublish();
+        }
     }
 
     return srs_error_copy(on_unpublish_error_);
@@ -2364,6 +2379,257 @@ VOID TEST(HlsTest, ExternalUnpublishDuringInternalTeardownEndsEpoch)
     EXPECT_FALSE(hls->suspended_);
     EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
     EXPECT_EQ(2, mock_controller->dispose_count_);
+}
+
+// The source accepts a new publisher as soon as the old publisher's unpublish completes, which can
+// happen while the old idle teardown still owns HLS and yields in the worker stop/join. The new
+// publish must not start against that teardown, and the old teardown must not leave it without HLS:
+// its first media starts a fresh epoch and replays its cached sequence headers.
+VOID TEST(HlsTest, AcceptedNewPublishStartsFreshEpochAfterIdleTeardown)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+    mock_config->hls_dispose_ = 1 * SRS_UTIME_SECONDS;
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    EXPECT_TRUE(mock_controller->on_publish_external_);
+    hls->last_update_time_ = 1;
+
+    // The old publisher disconnects and a new one is accepted while the internal teardown yields.
+    mock_controller->reenter_handoff_hls_ = hls.get();
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+
+    // The in-flight teardown released the old epoch once. The accepted publish waits instead of
+    // starting against the old muxer or being reported as the suspended old publisher.
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_FALSE(hls->suspended_);
+    EXPECT_TRUE(hls->pending_publish_);
+    EXPECT_TRUE(hls->external_disconnect_);
+    EXPECT_FALSE(hls->external_disconnect_pending_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(1, mock_controller->dispose_count_);
+
+    // The first media starts the new publisher with its own external epoch and replays its cached
+    // sequence headers, as a resume does for the same publisher.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
+    HELPER_EXPECT_SUCCESS(mock_hls_keyframe(format.get(), video_packet.get()));
+    HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
+    EXPECT_TRUE(hls->enabled_);
+    EXPECT_FALSE(hls->pending_publish_);
+    EXPECT_FALSE(hls->external_disconnect_);
+    EXPECT_FALSE(hls->external_disconnect_pending_);
+    EXPECT_EQ(2, mock_controller->on_publish_count_);
+    EXPECT_TRUE(mock_controller->on_publish_external_);
+    EXPECT_EQ(1, mock_hub.on_hls_request_sh_count_);
+    EXPECT_EQ(1, mock_controller->write_video_count_);
+
+    // The fresh epoch behaves as a normal published epoch: an idle dispose suspends it and the
+    // same publisher's media resumes it internally.
+    hls->last_update_time_ = 1;
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_TRUE(hls->suspended_);
+    EXPECT_EQ(2, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
+    EXPECT_EQ(2, mock_controller->dispose_count_);
+
+    HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
+    EXPECT_TRUE(hls->enabled_);
+    EXPECT_EQ(3, mock_controller->on_publish_count_);
+    EXPECT_FALSE(mock_controller->on_publish_external_);
+    EXPECT_EQ(2, mock_hub.on_hls_request_sh_count_);
+    EXPECT_EQ(2, mock_controller->write_video_count_);
+
+    hls->on_unpublish();
+}
+
+// A new publisher accepted during the old idle teardown can leave before its fresh epoch starts.
+// It created no epoch, so its leave only cancels the pending start: it must not tear the old epoch
+// down again, replay the old sequence headers, or be resurrected by later media.
+VOID TEST(HlsTest, PendingNewPublishLeavingBeforeStartIsForgotten)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+    mock_config->hls_dispose_ = 1 * SRS_UTIME_SECONDS;
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    hls->last_update_time_ = 1;
+
+    mock_controller->reenter_handoff_hls_ = hls.get();
+    mock_controller->reenter_handoff_pending_unpublish_ = true;
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_FALSE(hls->suspended_);
+    EXPECT_FALSE(hls->pending_publish_);
+    EXPECT_TRUE(hls->external_disconnect_);
+    EXPECT_FALSE(hls->external_disconnect_pending_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(1, mock_controller->dispose_count_);
+
+    // Media does not resurrect the publisher that left before starting.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
+    HELPER_EXPECT_SUCCESS(mock_hls_keyframe(format.get(), video_packet.get()));
+    HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_EQ(0, mock_controller->write_video_count_);
+    EXPECT_EQ(0, mock_hub.on_hls_request_sh_count_);
+
+    // A later genuine publish starts normally with its own fresh state.
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    EXPECT_TRUE(hls->enabled_);
+    EXPECT_FALSE(hls->external_disconnect_);
+    EXPECT_EQ(2, mock_controller->on_publish_count_);
+    EXPECT_TRUE(mock_controller->on_publish_external_);
+
+    hls->on_unpublish();
+}
+
+// The internal reload shares the same gate: its unpublish(false) can yield while the old publisher
+// leaves and a new one is accepted. The reload must not republish the old epoch; it starts the
+// accepted publisher with a fresh epoch, without waiting for later media.
+VOID TEST(HlsTest, AcceptedNewPublishStartsFreshEpochAfterReloadTeardown)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    hls->async_reload_ = true;
+    mock_controller->reenter_handoff_hls_ = hls.get();
+
+    int reloading = 0, reloaded = 0, refreshed = 0;
+    HELPER_EXPECT_SUCCESS(hls->do_reload(&reloading, &reloaded, &refreshed));
+    EXPECT_EQ(1, reloading);
+    EXPECT_EQ(1, reloaded);
+    EXPECT_EQ(1, refreshed);
+    EXPECT_FALSE(hls->async_reload_);
+    EXPECT_FALSE(hls->reloading_);
+
+    // The old epoch was torn down internally once, then the accepted new publisher started with an
+    // external publish and its sequence headers were replayed once.
+    EXPECT_TRUE(hls->enabled_);
+    EXPECT_FALSE(hls->pending_publish_);
+    EXPECT_FALSE(hls->external_disconnect_);
+    EXPECT_FALSE(hls->external_disconnect_pending_);
+    EXPECT_EQ(2, mock_controller->on_publish_count_);
+    EXPECT_TRUE(mock_controller->on_publish_external_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(0, mock_controller->dispose_count_);
+    EXPECT_EQ(1, mock_hub.on_hls_request_sh_count_);
+
+    // The first media is handled by the fresh epoch, with no further publish or reload.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
+    HELPER_EXPECT_SUCCESS(mock_hls_keyframe(format.get(), video_packet.get()));
+    HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
+    EXPECT_EQ(2, mock_controller->on_publish_count_);
+    EXPECT_EQ(1, mock_controller->write_video_count_);
+
+    hls->on_unpublish();
+}
+
+// The reload path also handles a new publisher that leaves before its fresh epoch starts: the
+// pending start is cancelled and the old epoch stays gone.
+VOID TEST(HlsTest, PendingNewPublishLeavingBeforeReloadStartIsForgotten)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    hls->async_reload_ = true;
+    mock_controller->reenter_handoff_hls_ = hls.get();
+    mock_controller->reenter_handoff_pending_unpublish_ = true;
+
+    int reloading = 0, reloaded = 0, refreshed = 0;
+    HELPER_EXPECT_SUCCESS(hls->do_reload(&reloading, &reloaded, &refreshed));
+    EXPECT_EQ(1, reloading);
+    EXPECT_EQ(1, reloaded);
+    EXPECT_EQ(1, refreshed);
+    EXPECT_FALSE(hls->async_reload_);
+    EXPECT_FALSE(hls->reloading_);
+
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_FALSE(hls->pending_publish_);
+    EXPECT_TRUE(hls->external_disconnect_);
+    EXPECT_FALSE(hls->external_disconnect_pending_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_EQ(1, mock_controller->on_unpublish_count_);
+    EXPECT_FALSE(mock_controller->on_unpublish_external_);
+    EXPECT_EQ(1, mock_controller->on_external_disconnect_count_);
+    EXPECT_EQ(0, mock_hub.on_hls_request_sh_count_);
+
+    // Media after the cancelled pending start does not resurrect it or the old epoch.
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    SrsUniquePtr<SrsMediaPacket> video_packet(new SrsMediaPacket());
+    HELPER_EXPECT_SUCCESS(mock_hls_keyframe(format.get(), video_packet.get()));
+    HELPER_EXPECT_SUCCESS(hls->on_video(video_packet.get(), format.get()));
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_EQ(1, mock_controller->on_publish_count_);
+    EXPECT_EQ(0, mock_controller->write_video_count_);
+    EXPECT_EQ(0, mock_hub.on_hls_request_sh_count_);
 }
 
 // HLS turned off by an unpublish, by an error under hls_on_error ignore, or by

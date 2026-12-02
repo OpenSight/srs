@@ -2267,6 +2267,19 @@ static std::string hls_startup_read_file(const std::string &path)
     return ss.str();
 }
 
+// The first media URI in a playlist, skipping tags and comments.
+static std::string hls_startup_first_playlist_uri(const std::string &m3u8)
+{
+    std::stringstream ss(m3u8);
+    std::string line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line[0] != '#') {
+            return line;
+        }
+    }
+    return "";
+}
+
 // The stream types of every PMT section in an SRS-written TS, in transmission order. SRS writes
 // each PMT in a single payload-unit-start packet, so this minimal parser is enough.
 static std::vector<std::vector<uint8_t> > hls_startup_pmt_stream_types(const std::string &data)
@@ -6649,10 +6662,20 @@ VOID TEST(HlsStartupVideoTest, FailedM3u8RefreshDoesNotMarkListedFirstSegment)
     // still being retained for a possible first video frame.
     HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 0, 10));
     ASSERT_TRUE(muxer->current_written_);
+
+    std::string failed_path = muxer->current_->fullpath();
+    ASSERT_EQ(0, muxer->current_->sequence_no_);
     factory.fail_ = true;
     HELPER_EXPECT_FAILED(muxer->segment_close());
     factory.fail_ = false;
     EXPECT_FALSE(muxer->has_published_segment());
+
+    // The never-listed entry and its file are gone, so its sequence number is free for the first
+    // real entry rather than leaving an orphan that a later refresh could list.
+    EXPECT_EQ(0, muxer->segments_->size());
+    EXPECT_EQ(0, muxer->sequence_no());
+    SrsPath path;
+    EXPECT_FALSE(path.exists(failed_path));
 
     // The reload/resume of the same publisher keeps that truth: there is no listed first segment,
     // so a video config header still arms the wait.
@@ -6662,6 +6685,74 @@ VOID TEST(HlsStartupVideoTest, FailedM3u8RefreshDoesNotMarkListedFirstSegment)
     HELPER_ASSERT_SUCCESS(hls_startup_send_sequence_header(controller.get(), format.get()));
     EXPECT_TRUE(controller->startup_video_protect_);
 
+    // The next real close writes the playlist successfully. The recovered playlist starts with the
+    // audio+video entry, never the failed pure-audio one, and reuses its sequence number.
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 1000, 10));
+    const uint8_t idr[] = {0x65};
+    HELPER_ASSERT_SUCCESS(hls_startup_write_video_nalus(controller.get(), format.get(), 3400, SrsVideoCodecIdAVC,
+                                                        SrsVideoAvcFrameTypeKeyFrame, SrsVideoAvcFrameTraitNALU, idr, 1));
+    ASSERT_FALSE(controller->startup_video_protect_);
+    ASSERT_TRUE(controller->startup_video_written_);
+    ASSERT_TRUE(muxer->current_written_);
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish(false));
+
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *av_seg = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(av_seg != NULL);
+    EXPECT_EQ(0, av_seg->sequence_no_);
+    EXPECT_EQ(failed_path, av_seg->fullpath());
+    EXPECT_TRUE(path.exists(av_seg->fullpath()));
+
+    const std::string m3u8 = "./objs/nginx/html/live/" + stream + ".m3u8";
+    std::string playlist = hls_startup_read_file(m3u8);
+    EXPECT_EQ(av_seg->uri_, hls_startup_first_playlist_uri(playlist));
+
+    std::string av_data = hls_startup_read_file(av_seg->fullpath());
+    std::vector<std::vector<uint8_t> > av_pmts = hls_startup_pmt_stream_types(av_data);
+    ASSERT_FALSE(av_pmts.empty());
+    bool has_audio = false, has_video = false;
+    for (size_t i = 0; i < av_pmts[0].size(); i++) {
+        if (av_pmts[0][i] == SrsTsStreamAudioAAC) {
+            has_audio = true;
+        }
+        if (av_pmts[0][i] == SrsTsStreamVideoH264) {
+            has_video = true;
+        }
+    }
+    EXPECT_TRUE(has_audio);
+    EXPECT_TRUE(has_video);
+
+    // A later close fails its refresh after shrink has expired this already listed AV entry. The
+    // old playlist is still on disk and references it, so the failed close must restore the entry
+    // and keep its file, while rolling back only the never-listed new entry.
+    std::string listed_path = av_seg->fullpath();
+    std::string listed_uri = av_seg->uri_;
+    muxer->hls_window_ = 500 * SRS_UTIME_MILLISECONDS;
+
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 4000, 10));
+    // Write the tail while the writer still works, then fail only the final playlist write so the
+    // close reaches the refresh instead of failing an earlier media write.
+    HELPER_ASSERT_SUCCESS(muxer->flush_audio(controller->tsmc_));
+    std::string failed_second_path = muxer->current_->fullpath();
+    ASSERT_EQ(1, muxer->current_->sequence_no_);
+
+    factory.fail_ = true;
+    HELPER_EXPECT_FAILED(muxer->segment_close());
+    factory.fail_ = false;
+
+    EXPECT_EQ(1, muxer->segments_->size());
+    EXPECT_EQ((ISrsFragment *)av_seg, muxer->segments_->at(0));
+    EXPECT_TRUE(path.exists(listed_path));
+    EXPECT_FALSE(path.exists(failed_second_path));
+    EXPECT_EQ(1, muxer->sequence_no());
+
+    playlist = hls_startup_read_file(m3u8);
+    EXPECT_EQ(listed_uri, hls_startup_first_playlist_uri(playlist));
+
+    // Stop the worker the failed close left running, without closing another segment.
     HELPER_EXPECT_SUCCESS(controller->on_unpublish(false));
     controller->dispose();
     hls_startup_cleanup(stream);

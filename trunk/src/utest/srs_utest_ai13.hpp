@@ -158,6 +158,11 @@ public:
     // When set, an internal on_unpublish reenters the HLS external unpublish once, modeling a
     // publisher disconnect that interleaves while the internal teardown yields in the worker.
     SrsHls *reenter_unpublish_hls_;
+    // When set, an internal on_unpublish models the full handoff: the old publisher disconnects,
+    // the source accepts a new publisher at the same URL, and optionally that new publisher leaves
+    // again before the internal teardown returns.
+    SrsHls *reenter_handoff_hls_;
+    bool reenter_handoff_pending_unpublish_;
     // Whether the last controller publish or unpublish came from the publisher itself rather than
     // from an HLS-internal reload or dispose/resume.
     bool on_publish_external_;
