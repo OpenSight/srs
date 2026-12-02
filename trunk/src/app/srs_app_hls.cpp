@@ -2503,6 +2503,13 @@ srs_error_t SrsHlsMuxer::do_refresh_m3u8(string m3u8_file)
         return srs_error_wrap(err, "hls: write m3u8");
     }
 
+    // The writer may buffer the complete playlist, so a later close() cannot report a full disk
+    // before the temp file replaces the previous playlist. seek2 flushes the buffered write and
+    // returns that error here; the existing refresh rollback then keeps the old playlist in place.
+    if ((err = writer->seek2(0)) != srs_success) {
+        return srs_error_wrap(err, "hls: flush m3u8");
+    }
+
     return err;
 }
 
@@ -3506,6 +3513,20 @@ void SrsHlsController::on_external_disconnect()
     reset_startup_video();
 }
 
+void SrsHlsController::use_pending_publish_epoch(srs_utime_t start, std::string cid)
+{
+    // The accepted publish's settings were pinned when the source took it; its deadline must run
+    // from that moment, not from the later idle cycle or media callback that starts the epoch.
+    if (start <= 0) {
+        return;
+    }
+
+    startup_publish_start_ = start;
+    if (!cid.empty()) {
+        startup_publish_cid_ = cid;
+    }
+}
+
 // LCOV_EXCL_START
 srs_error_t SrsHlsController::on_sequence_header(SrsMediaPacket *msg, SrsFormat *format)
 {
@@ -4269,6 +4290,8 @@ SrsHls::SrsHls()
     external_disconnect_ = false;
     external_disconnect_pending_ = false;
     pending_publish_ = false;
+    pending_publish_start_ = 0;
+    pending_publish_cid_ = "";
     disposing_ = false;
     async_reload_ = reloading_ = false;
     last_update_time_ = 0;
@@ -4401,6 +4424,14 @@ srs_error_t SrsHls::cycle()
     if (unpublishing_)
         return err;
 
+    // The old idle teardown or disposal has released the controller. Start the accepted publisher
+    // now, even when it sent no further media, so replaying its cached sequence headers arms the
+    // first-frame deadline and this periodic work can enforce it. A reload or another teardown still
+    // owning the controller leaves the pending start to its own completion.
+    if (pending_publish_ && (err = start_pending_publish()) != srs_success) {
+        return srs_error_wrap(err, "hls: start pending publish");
+    }
+
     // Regular periodic work of the controller, such as the startup video deadline, must run even
     // when hls_dispose is disabled, when the HLS is suspended by an idle dispose, and while a
     // reload is pending with no media to drive it. The deadline belongs to the external publish,
@@ -4470,8 +4501,13 @@ srs_error_t SrsHls::start_pending_publish()
     }
 
     // Consume it before publish, so media replayed for the sequence headers cannot start a second
-    // epoch.
+    // epoch. Keep the start and context id recorded at acceptance: this epoch belongs to that
+    // publish even when an idle cycle starts it later.
     pending_publish_ = false;
+    srs_utime_t publish_start = pending_publish_start_;
+    std::string publish_cid = pending_publish_cid_;
+    pending_publish_start_ = 0;
+    pending_publish_cid_ = "";
 
     // This is a true new external publish, not the reload or resume of the publisher that left.
     if ((err = publish_controller(true)) != srs_success) {
@@ -4481,6 +4517,12 @@ srs_error_t SrsHls::start_pending_publish()
     // publish_controller declines when HLS is disabled for this vhost; there is nothing to feed.
     if (!enabled_) {
         return err;
+    }
+
+    // publish_controller stamps the epoch with the moment it ran; restore the accepted publisher's
+    // own start and id before its cached sequence header arms the timed protection.
+    if (controller_) {
+        controller_->use_pending_publish_epoch(publish_start, publish_cid);
     }
 
     // The new publisher may have sent its sequence header while the old teardown still owned HLS,
@@ -4548,6 +4590,8 @@ srs_error_t SrsHls::publish_controller(bool external_publish)
     // shared source publish is not blocked, and start it after that work returns.
     if (external_publish && (unpublishing_ || disposing_)) {
         pending_publish_ = true;
+        pending_publish_start_ = srs_time_monotonic();
+        pending_publish_cid_ = _srs_context->get_id().c_str();
         return err;
     }
 
@@ -4606,6 +4650,8 @@ void SrsHls::unpublish_controller(bool external_publish)
     // headers, or resume it.
     if (external_publish && pending_publish_) {
         pending_publish_ = false;
+        pending_publish_start_ = 0;
+        pending_publish_cid_ = "";
         return;
     }
 

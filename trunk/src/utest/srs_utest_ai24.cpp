@@ -1847,8 +1847,12 @@ class MockFailingLiveFileWriter : public MockLiveFileWriter
 {
 public:
     bool *fail_;
+    bool *fail_seek_;
 
-    MockFailingLiveFileWriter(int *live, bool *fail) : MockLiveFileWriter(live), fail_(fail) {}
+    MockFailingLiveFileWriter(int *live, bool *fail, bool *fail_seek = NULL)
+        : MockLiveFileWriter(live), fail_(fail), fail_seek_(fail_seek)
+    {
+    }
     virtual ~MockFailingLiveFileWriter() {}
 
     virtual srs_error_t write(void *buf, size_t count, ssize_t *pnwrite)
@@ -1858,19 +1862,28 @@ public:
         }
         return MockLiveFileWriter::write(buf, count, pnwrite);
     }
+
+    virtual srs_error_t seek2(int64_t offset)
+    {
+        if (fail_seek_ && *fail_seek_) {
+            return srs_error_new(ERROR_SYSTEM_FILE_SEEK, "mock seek failed");
+        }
+        return MockLiveFileWriter::seek2(offset);
+    }
 };
 
-// A factory whose file writers count the writers alive, and fail each write while asked to.
+// A factory whose file writers count the writers alive, and fail each write or seek while asked to.
 class MockAppFactoryFailingWriters : public SrsAppFactory
 {
 public:
     int live_;
     bool fail_;
+    bool fail_seek_;
 
-    MockAppFactoryFailingWriters() : live_(0), fail_(false) {}
+    MockAppFactoryFailingWriters() : live_(0), fail_(false), fail_seek_(false) {}
     virtual ~MockAppFactoryFailingWriters() {}
 
-    virtual ISrsFileWriter *create_file_writer() { return new MockFailingLiveFileWriter(&live_, &fail_); }
+    virtual ISrsFileWriter *create_file_writer() { return new MockFailingLiveFileWriter(&live_, &fail_, &fail_seek_); }
 };
 
 // The TS unpublish fails to write the last audio and leaves its segment open, as with
@@ -6728,7 +6741,6 @@ VOID TEST(HlsStartupVideoTest, FailedM3u8RefreshDoesNotMarkListedFirstSegment)
     // and keep its file, while rolling back only the never-listed new entry.
     std::string listed_path = av_seg->fullpath();
     std::string listed_uri = av_seg->uri_;
-    muxer->hls_window_ = 500 * SRS_UTIME_MILLISECONDS;
 
     HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
     HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
@@ -6736,6 +6748,9 @@ VOID TEST(HlsStartupVideoTest, FailedM3u8RefreshDoesNotMarkListedFirstSegment)
     // Write the tail while the writer still works, then fail only the final playlist write so the
     // close reaches the refresh instead of failing an earlier media write.
     HELPER_ASSERT_SUCCESS(muxer->flush_audio(controller->tsmc_));
+    // on_publish reloads the config's 60s window, so set the short window that forces the listed AV
+    // entry out during this close after that reload.
+    muxer->hls_window_ = 500 * SRS_UTIME_MILLISECONDS;
     std::string failed_second_path = muxer->current_->fullpath();
     ASSERT_EQ(1, muxer->current_->sequence_no_);
 
@@ -6753,6 +6768,64 @@ VOID TEST(HlsStartupVideoTest, FailedM3u8RefreshDoesNotMarkListedFirstSegment)
     EXPECT_EQ(listed_uri, hls_startup_first_playlist_uri(playlist));
 
     // Stop the worker the failed close left running, without closing another segment.
+    HELPER_EXPECT_SUCCESS(controller->on_unpublish(false));
+    controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// The playlist writer may buffer the complete M3U8 and report a full disk only when the buffer is
+// flushed or closed. A failed seek flushes it before the temp file replaces the previous playlist,
+// so the close rolls back the new entry and the old playlist still lists its intact file.
+VOID TEST(HlsM3u8RefreshTest, BufferedSeekFailureKeepsPreviousPlaylist)
+{
+    srs_error_t err;
+    const std::string stream = "hls-m3u8-seek-failed";
+    hls_startup_cleanup(stream);
+
+    MockAppConfig mock_config;
+    MockAppFactoryFailingWriters factory;
+    SrsUniquePtr<SrsHlsController> controller(new SrsHlsController());
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    muxer->app_factory_ = &factory;
+
+    MockFmp4SrsRequest req;
+    HELPER_ASSERT_SUCCESS(hls_startup_start_controller(controller.get(), &mock_config, &req, stream));
+
+    SrsUniquePtr<SrsFormat> format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_aac(format.get()));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 0, 10));
+    HELPER_ASSERT_SUCCESS(muxer->flush_audio(controller->tsmc_));
+    HELPER_ASSERT_SUCCESS(muxer->segment_close());
+
+    ASSERT_EQ(1, muxer->segments_->size());
+    SrsHlsSegment *listed = dynamic_cast<SrsHlsSegment *>(muxer->segments_->at(0));
+    ASSERT_TRUE(listed != NULL);
+    const std::string listed_path = listed->fullpath();
+    const std::string listed_uri = listed->uri_;
+    const std::string m3u8 = "./objs/nginx/html/live/" + stream + ".m3u8";
+    EXPECT_EQ(listed_uri, hls_startup_first_playlist_uri(hls_startup_read_file(m3u8)));
+
+    // The next close writes the complete new playlist, but its flush fails after the write, before
+    // the rename. The old playlist must stay valid and the new entry must be rolled back.
+    HELPER_ASSERT_SUCCESS(controller->on_publish(&req, false));
+    HELPER_ASSERT_SUCCESS(hls_startup_write_aac_run(controller.get(), format.get(), 100, 23, 4000, 10));
+    HELPER_ASSERT_SUCCESS(muxer->flush_audio(controller->tsmc_));
+    const std::string failed_path = muxer->current_->fullpath();
+    ASSERT_EQ(1, muxer->current_->sequence_no_);
+
+    factory.fail_seek_ = true;
+    HELPER_EXPECT_FAILED(muxer->segment_close());
+    factory.fail_seek_ = false;
+
+    SrsPath path;
+    EXPECT_EQ(1, muxer->segments_->size());
+    EXPECT_EQ((ISrsFragment *)listed, muxer->segments_->at(0));
+    EXPECT_TRUE(path.exists(listed_path));
+    EXPECT_FALSE(path.exists(failed_path));
+    EXPECT_EQ(1, muxer->sequence_no());
+    EXPECT_EQ(listed_uri, hls_startup_first_playlist_uri(hls_startup_read_file(m3u8)));
+
     HELPER_EXPECT_SUCCESS(controller->on_unpublish(false));
     controller->dispose();
     hls_startup_cleanup(stream);
@@ -7005,5 +7078,188 @@ VOID TEST(HlsStartupVideoTest, ProtectionDropsEmptyAacAggregates)
     hls_startup_expect_merged_segment(seg, SrsTsStreamVideoH264);
 
     controller->dispose();
+    hls_startup_cleanup(stream);
+}
+
+// The mock config must enable HLS for SrsHls, while its controller settings still come from the
+// shared startup mock.
+class MockPendingPublishConfig : public MockAppConfig
+{
+public:
+    virtual bool get_hls_enabled(std::string vhost) { return true; }
+};
+
+// A real TS controller that models the handoff at the exact seam: the old publisher's internal
+// teardown is inside on_unpublish when the old publisher leaves, the source accepts a replacement,
+// and the replacement's cached video sequence header arrives with no media after it.
+class MockPendingPublishController : public SrsHlsController
+{
+public:
+    SrsHls *handoff_hls_;
+    SrsMediaPacket *handoff_sh_packet_;
+    SrsFormat *handoff_sh_format_;
+    int handoff_count_;
+    int external_publish_count_;
+    std::string replacement_cid_;
+
+    MockPendingPublishController()
+        : handoff_hls_(NULL), handoff_sh_packet_(NULL), handoff_sh_format_(NULL), handoff_count_(0),
+          external_publish_count_(0)
+    {
+    }
+
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true)
+    {
+        if (external_publish) {
+            external_publish_count_++;
+        }
+        return SrsHlsController::on_publish(req, external_publish);
+    }
+
+    virtual srs_error_t on_unpublish(bool external_publish = true)
+    {
+        srs_error_t err = SrsHlsController::on_unpublish(external_publish);
+        if (err != srs_success || external_publish || handoff_hls_ == NULL || handoff_count_ > 0) {
+            return err;
+        }
+        handoff_count_++;
+
+        SrsHls *hls = handoff_hls_;
+        // The old publisher leaves, and the replacement is accepted while HLS still owns the old
+        // teardown. This publisher's cached sequence header is all it ever sends.
+        hls->on_unpublish();
+        SrsContextId saved = _srs_context->get_id();
+        _srs_context->set_id(SrsContextId().set_value(replacement_cid_));
+        srs_error_t publish_err = hls->on_publish();
+        srs_error_t sh_err = hls->on_video(handoff_sh_packet_, handoff_sh_format_);
+        _srs_context->set_id(saved);
+
+        if (publish_err != srs_success) {
+            srs_freep(sh_err);
+            return publish_err;
+        }
+        return sh_err;
+    }
+};
+
+// The hub replays the new publisher's cached video sequence header when HLS asks for it, as the
+// real source does after the old epoch released the controller.
+class MockPendingPublishHub : public MockOriginHub
+{
+public:
+    SrsHls *replay_hls_;
+    SrsMediaPacket *replay_packet_;
+    SrsFormat *replay_format_;
+
+    MockPendingPublishHub() : replay_hls_(NULL), replay_packet_(NULL), replay_format_(NULL) {}
+
+    virtual srs_error_t on_hls_request_sh()
+    {
+        srs_error_t err = MockOriginHub::on_hls_request_sh();
+        if (err != srs_success || replay_hls_ == NULL || replay_packet_ == NULL || replay_format_ == NULL) {
+            return err;
+        }
+        return replay_hls_->on_video(replay_packet_, replay_format_);
+    }
+};
+
+// A replacement publisher can be accepted and deliver a real cached video sequence header while the
+// old idle teardown is inside on_unpublish, then send no more media. Once the cycle releases the old
+// controller, the periodic work must start that epoch itself, feed the cached header, and enforce
+// the first-frame timeout from the original publish start with the replacement's own context id.
+VOID TEST(HlsStartupVideoTest, PendingPublishWithoutMediaTimesOutFromAcceptedStart)
+{
+    srs_error_t err;
+    const std::string stream = "hls-sv-pending-timeout";
+    hls_startup_cleanup(stream);
+
+    SrsUniquePtr<MockPendingPublishConfig> mock_config(new MockPendingPublishConfig());
+    mock_config->hls_dispose_ = 1 * SRS_UTIME_SECONDS;
+    mock_config->hls_startup_video_timeout_ = 1 * SRS_UTIME_SECONDS;
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    MockFmp4SrsRequest req;
+    req.stream_ = stream;
+    MockPendingPublishHub hub;
+    HELPER_ASSERT_SUCCESS(hls->initialize(&hub, &req));
+
+    // Keep the real TS controller, but let it model the handoff inside the internal teardown.
+    srs_freep(hls->controller_);
+    MockPendingPublishController *controller = new MockPendingPublishController();
+    hls->controller_ = controller;
+    controller->config_ = mock_config.get();
+    HELPER_ASSERT_SUCCESS(controller->initialize());
+
+    SrsUniquePtr<SrsFormat> sh_format(new SrsFormat());
+    HELPER_ASSERT_SUCCESS(hls_startup_prepare_video_sh(sh_format.get(), SrsVideoCodecIdAVC));
+    SrsUniquePtr<SrsMediaPacket> sh_packet(new SrsMediaPacket());
+    sh_packet->message_type_ = SrsFrameTypeVideo;
+
+    controller->handoff_hls_ = hls.get();
+    controller->handoff_sh_packet_ = sh_packet.get();
+    controller->handoff_sh_format_ = sh_format.get();
+    controller->replacement_cid_ = "pending-replacement-cid";
+    hub.replay_hls_ = hls.get();
+    hub.replay_packet_ = sh_packet.get();
+    hub.replay_format_ = sh_format.get();
+
+    SrsContextId saved_cid = _srs_context->get_id();
+    _srs_context->set_id(SrsContextId().set_value("pending-initial-cid"));
+    HELPER_ASSERT_SUCCESS(hls->on_publish());
+    _srs_context->set_id(saved_cid);
+    ASSERT_EQ(1, controller->external_publish_count_);
+
+    // The idle teardown accepts the replacement and receives its cached header, which is dropped
+    // while the old epoch still owns HLS. Silence follows.
+    hls->last_update_time_ = 1;
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+
+    EXPECT_TRUE(hls->pending_publish_);
+    EXPECT_FALSE(hls->enabled_);
+    EXPECT_FALSE(hls->suspended_);
+    EXPECT_TRUE(hls->external_disconnect_);
+    EXPECT_FALSE(hls->external_disconnect_pending_);
+    EXPECT_TRUE(hls->pending_publish_start_ > 0);
+    EXPECT_EQ("pending-replacement-cid", hls->pending_publish_cid_);
+    EXPECT_EQ(1, controller->external_publish_count_);
+    EXPECT_EQ(0, hub.on_hls_request_sh_count_);
+    EXPECT_FALSE(controller->startup_video_protect_);
+
+    // Age the accepted start so the cycle below observes the deadline deterministically. The point
+    // is that the epoch uses this recorded start, not the moment the later cycle runs.
+    srs_utime_t accepted_start = srs_time_monotonic() - 2 * SRS_UTIME_SECONDS;
+    hls->pending_publish_start_ = accepted_start;
+
+    // The next cycle starts the pending epoch with no media at all, replays the cached header, and
+    // the same periodic work enforces the timeout against the accepted start.
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+
+    EXPECT_FALSE(hls->pending_publish_);
+    EXPECT_TRUE(hls->enabled_);
+    EXPECT_FALSE(hls->suspended_);
+    EXPECT_FALSE(hls->external_disconnect_);
+    EXPECT_EQ(2, controller->external_publish_count_);
+    EXPECT_EQ(1, hub.on_hls_request_sh_count_);
+    EXPECT_TRUE(controller->startup_video_protect_);
+    EXPECT_FALSE(controller->startup_video_written_);
+    EXPECT_EQ(accepted_start, controller->startup_publish_start_);
+    EXPECT_EQ("pending-replacement-cid", controller->startup_publish_cid_);
+    EXPECT_TRUE(controller->startup_video_timeout_logged_);
+    EXPECT_TRUE(controller->startup_video_timed_out_);
+
+    SrsHlsMuxer *muxer = dynamic_cast<SrsHlsMuxer *>(controller->muxer_);
+    ASSERT_TRUE(muxer != NULL);
+    EXPECT_FALSE(muxer->has_published_segment());
+
+    // Further silence does not start another epoch, replay again or log the timeout twice.
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+    EXPECT_EQ(2, controller->external_publish_count_);
+    EXPECT_EQ(1, hub.on_hls_request_sh_count_);
+    EXPECT_TRUE(controller->startup_video_timeout_logged_);
+
+    hls->on_unpublish();
+    hls->dispose();
     hls_startup_cleanup(stream);
 }
