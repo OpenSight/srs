@@ -21,6 +21,7 @@
 
 class SrsFormat;
 class SrsMediaPacket;
+class SrsParsedVideoPacket;
 class SrsAmf0Object;
 class SrsRtmpJitter;
 class SrsTsContextWriter;
@@ -229,6 +230,12 @@ public:
     virtual bool is_segment_overflow() = 0;
     virtual bool is_segment_absolutely_overflow() = 0;
     virtual bool wait_keyframe() = 0;
+    // Whether a segment of this publish is already listed in the playlist. Recovered entries from a
+    // previous publish do not count.
+    virtual bool has_published_segment() = 0;
+    // Discard the current unlisted segment when it already holds audio written before any video, so
+    // it can never be listed as a pure-audio entry, and open a fresh one. Returns whether discarded.
+    virtual bool discard_unlisted_audio() = 0;
 
 public:
     virtual srs_error_t on_publish(ISrsRequest *req) = 0;
@@ -356,6 +363,9 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // Whether the last published segment was audio-only. The first video-bearing segment after it starts a new track
     // set and needs a discontinuity, even when it is opened empty after a normal reap.
     bool last_segment_audio_only_;
+    // Whether any segment of this publish has been listed, so startup protection must not arm. Reset
+    // on publish, not by a recovered playlist from a previous publish.
+    bool published_in_publish_;
 
 public:
     SrsHlsMuxer();
@@ -418,6 +428,10 @@ public:
     // Whether segment absolutely overflow, for pure audio to reap segment,
     // that is whether the current segment duration>=2*(the segment in config)
     virtual bool is_segment_absolutely_overflow();
+    // Whether a segment of this publish is already listed in the playlist.
+    virtual bool has_published_segment();
+    // Discard the current unlisted audio-only segment and open a fresh one.
+    virtual bool discard_unlisted_audio();
 
 public:
     // Whether current hls muxer is pure audio mode.
@@ -658,6 +672,8 @@ public:
     virtual srs_error_t on_unpublish() = 0;
 
 public:
+    // Regular periodic handling, for deadlines that must fire even without new media.
+    virtual srs_error_t cycle() = 0;
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format) = 0;
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format) = 0;
 
@@ -729,6 +745,26 @@ SRS_DECLARE_PRIVATE: // clang-format on
     int64_t startup_audio_max_dts_;
     size_t startup_audio_bytes_;
 
+// clang-format off
+    SRS_DECLARE_PRIVATE: // clang-format on
+    // The settings of this publish, fixed at on_publish. The timeout is 0 when protection is off.
+    srs_utime_t startup_video_timeout_;
+    srs_utime_t startup_audio_max_duration_;
+    // The publish start and stream URL, for the structured timeout and recovery alarms.
+    srs_utime_t startup_publish_start_;
+    std::string startup_stream_url_;
+    // Whether this publish has a valid video config header and no listed segment yet, so audio is
+    // retained and never published as a pure-audio first segment until a decodable video arrives.
+    bool startup_video_protect_;
+    // Whether a supported and valid AVC/HEVC config header established the video expectation.
+    bool startup_video_expected_;
+    // Whether the first-frame deadline alarm was logged once for this publish.
+    bool startup_video_timeout_logged_;
+    // Whether the deadline passed, so a later keyframe logs its recovery with its media time.
+    bool startup_video_timed_out_;
+    // Whether the first decodable video was written into a segment of this publish.
+    bool startup_video_written_;
+
 public:
     SrsHlsController();
     virtual ~SrsHlsController();
@@ -736,6 +772,7 @@ public:
 public:
     virtual srs_error_t initialize();
     virtual void dispose();
+    virtual srs_error_t cycle();
     virtual int sequence_no();
     virtual std::string ts_url();
     virtual srs_utime_t duration();
@@ -765,6 +802,32 @@ SRS_DECLARE_PRIVATE: // clang-format on
 
 // clang-format off
 SRS_DECLARE_PRIVATE: // clang-format on
+    // Reset the startup video protection state of a new or ended publish.
+    virtual void reset_startup_video();
+    // Arm the protection at a valid video config header of this publish. Discard any audio already
+    // written into the unlisted segment and keep retaining the audio that is still unwritten.
+    virtual void arm_startup_video();
+    // Whether a video config header of this publish may arm the protection.
+    virtual bool can_arm_startup_video();
+    // Enforce the first-frame deadline on the monotonic publish clock. Returns true when this call
+    // is the one that observed the deadline and discarded the unpublished startup data.
+    virtual bool check_startup_video_deadline();
+    // Check whether this frame is a real AVC IDR or HEVC IRAP with media payload. A config header,
+    // an ordinary frame or a lone FLV keyframe flag is not enough.
+    virtual bool is_startup_video_frame(SrsParsedVideoPacket *frame, SrsFormat *format);
+    // Remove retained startup audio too far from the actual keyframe media time, preserving the
+    // timestamps and order of the audio that remains.
+    virtual void trim_startup_audio_for_video(int64_t video_dts);
+    // Evict the oldest retained startup audio until both the media-span and byte bounds hold.
+    virtual void evict_startup_audio();
+    // Recompute the retained media-span and byte tracking from the groups and the pending aggregate.
+    virtual void recompute_startup_audio_tracking();
+    // Add one retained message to the media-span and byte tracking.
+    virtual void add_startup_audio_tracking(SrsTsMessage *msg);
+    // The startup audio media-span bound in 90kHz ticks for this publish.
+    virtual int64_t startup_audio_max_duration_ticks();
+    // Free the retained startup audio of a publisher that ended, without publishing it.
+    virtual void discard_startup_audio();
     // Free the retained startup audio and reset its tracking, as a new publish and dispose do.
     virtual void reset_startup_audio();
     // Reset only the media-span and byte tracking, after the retained audio is handed to the flow.
@@ -829,6 +892,8 @@ public:
 public:
     virtual srs_error_t initialize();
     virtual void dispose();
+    // The startup video deadline only applies to TS HLS, so fMP4 has no periodic work.
+    virtual srs_error_t cycle();
     // When publish or unpublish stream.
     virtual srs_error_t on_publish(ISrsRequest *req);
     virtual srs_error_t on_unpublish();

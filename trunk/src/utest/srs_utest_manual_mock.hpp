@@ -319,6 +319,8 @@ public:
     srs_utime_t dash_dispose_;
     bool dash_enabled_;
     srs_utime_t hls_dispose_;
+    srs_utime_t hls_startup_audio_max_duration_;
+    srs_utime_t hls_startup_video_timeout_;
     bool api_as_candidates_;
     bool resolve_api_domain_;
     bool keep_api_domain_;
@@ -353,6 +355,8 @@ public:
         dash_dispose_ = 0;
         dash_enabled_ = false;
         hls_dispose_ = 0;
+        hls_startup_audio_max_duration_ = 2 * SRS_UTIME_SECONDS;
+        hls_startup_video_timeout_ = 0;
         api_as_candidates_ = true;
         resolve_api_domain_ = true;
         keep_api_domain_ = false;
@@ -588,6 +592,8 @@ public:
     virtual bool get_vhost_hls_dts_directly(std::string vhost) { return true; }
     virtual bool get_hls_ctx_enabled(std::string vhost) { return true; }
     virtual bool get_hls_ts_ctx_enabled(std::string vhost) { return true; }
+    virtual srs_utime_t get_hls_startup_audio_max_duration(std::string vhost) { return hls_startup_audio_max_duration_; }
+    virtual srs_utime_t get_hls_startup_video_timeout(std::string vhost) { return hls_startup_video_timeout_; }
     virtual bool get_hls_master_m3u8_path_relative(std::string vhost) { return false; }
     virtual bool get_hls_recover(std::string vhost) { return true; }
     virtual bool get_forward_enabled(std::string vhost) { return forwards_directive_ != NULL || backend_directive_ != NULL; }

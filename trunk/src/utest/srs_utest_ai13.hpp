@@ -155,6 +155,7 @@ public:
     int write_audio_count_;
     int write_video_count_;
     int on_sequence_header_count_;
+    int cycle_count_;
     srs_error_t initialize_error_;
     srs_error_t on_publish_error_;
     srs_error_t on_unpublish_error_;
@@ -166,6 +167,7 @@ public:
     virtual void dispose();
     virtual srs_error_t on_publish(ISrsRequest *req);
     virtual srs_error_t on_unpublish();
+    virtual srs_error_t cycle();
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format);
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format);
     virtual srs_error_t on_sequence_header(SrsMediaPacket *msg, SrsFormat *format);

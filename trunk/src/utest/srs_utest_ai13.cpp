@@ -1733,6 +1733,7 @@ MockHlsController::MockHlsController()
     write_audio_count_ = 0;
     write_video_count_ = 0;
     on_sequence_header_count_ = 0;
+    cycle_count_ = 0;
     initialize_error_ = srs_success;
     on_publish_error_ = srs_success;
     on_unpublish_error_ = srs_success;
@@ -1766,6 +1767,12 @@ srs_error_t MockHlsController::on_unpublish()
 {
     on_unpublish_count_++;
     return srs_error_copy(on_unpublish_error_);
+}
+
+srs_error_t MockHlsController::cycle()
+{
+    cycle_count_++;
+    return srs_success;
 }
 
 srs_error_t MockHlsController::write_audio(SrsMediaPacket *shared_audio, SrsFormat *format)
@@ -1900,6 +1907,43 @@ VOID TEST(AppHlsTest, HlsReloadTypicalScenario)
     EXPECT_TRUE(hls->enabled_);
 
     // Clean up
+    hls->on_unpublish();
+}
+
+// The controller's periodic work, including the startup video deadline, must run on every HLS
+// cycle even when hls_dispose is zero. That early return is exactly where a media-independent
+// timeout would otherwise be lost.
+VOID TEST(AppHlsTest, HlsCycleRunsControllerWhenDisposeDisabled)
+{
+    srs_error_t err;
+
+    SrsUniquePtr<MockAppConfigForHlsNotify> mock_config(new MockAppConfigForHlsNotify());
+    mock_config->set_hls_enabled(true);
+    ASSERT_EQ(0, mock_config->get_hls_dispose("test.vhost"));
+
+    SrsUniquePtr<SrsHls> hls(new SrsHls());
+    hls->config_ = mock_config.get();
+
+    SrsUniquePtr<MockHlsRequest> req(new MockHlsRequest("test.vhost", "live", "stream1"));
+    MockOriginHub mock_hub;
+    HELPER_EXPECT_SUCCESS(hls->initialize(&mock_hub, req.get()));
+
+    srs_freep(hls->controller_);
+    MockHlsController *mock_controller = new MockHlsController();
+    hls->controller_ = mock_controller;
+
+    HELPER_EXPECT_SUCCESS(hls->on_publish());
+    ASSERT_TRUE(hls->enabled_);
+    EXPECT_EQ(0, mock_controller->cycle_count_);
+
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+    EXPECT_EQ(1, mock_controller->cycle_count_);
+
+    // A disabled HLS publication does not ask the controller for periodic work.
+    hls->enabled_ = false;
+    HELPER_EXPECT_SUCCESS(hls->cycle());
+    EXPECT_EQ(1, mock_controller->cycle_count_);
+
     hls->on_unpublish();
 }
 
