@@ -148,7 +148,7 @@ MIT AND BSD-2-Clause AND OpenSSL AND MPL-2.0 AND BSD-3-Clause AND LGPL-2.1-or-la
 4. 在 `--network=none` 的 AlmaLinux 10.2 `x86_64_v2` 容器中运行 `rpmbuild -ba --target x86_64_v2`，并在容器内再次校验 os-release 和 glibc 架构；
 5. 在 `build-info.json` 中记录逐包 Release 输入、声明镜像、实际镜像标签、builder 镜像 ID/摘要、os-release 和 glibc 架构，并生成 `SHA256SUMS`。
 
-构建默认从每个来源的 `release` 输入生成 Release，并在宿主机和容器内各校验一次；spec 的默认 Release 也必须与清单一致，否则发布构建失败。`--release <Release>` 只用于本地或生命周期测试（例如 `--release 2.2.20261130.el10`）；此时 `build-info.json` 记录 `release_override: true`，`release_inputs` 仍如实记录实际使用的逐包输入。
+构建默认从每个来源的 `release` 输入生成 Release，并在宿主机和容器内各校验一次；spec 的默认 Release 也必须与清单一致，否则发布构建失败。`--release <Release>` 只用于本地或生命周期测试（例如 `--release 3.2.20261203.el10`）；此时 `build-info.json` 记录 `release_override: true`，`release_inputs` 仍如实记录实际使用的逐包输入。
 
 `--base-image` 和 `--no-build-image` 只改变实际构建根，不会改变记录：`build-info.json` 会如实记录实际标签和不可变镜像 ID，并在 `build.runtime.base_image_matches_lock` 标出是否与锁定镜像一致。发布构建必须为 `true`；生命周期测试也会校验这一点。
 
@@ -163,7 +163,7 @@ MIT AND BSD-2-Clause AND OpenSSL AND MPL-2.0 AND BSD-3-Clause AND LGPL-2.1-or-la
 ```bash
 ./build-rpms.sh --source-dir /path/to/pinned/sources --out-dir dist
 ./build-rpms.sh --source-dir /path/to/pinned/sources --out-dir dist-r2 \
-    --release 2.2.20261130.el10
+    --release 3.2.20261203.el10
 ```
 
 然后从干净容器逐个执行场景：
