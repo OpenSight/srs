@@ -536,6 +536,10 @@ public:
     virtual bool get_vhost_hls_dts_directly(std::string vhost) = 0;
     virtual bool get_hls_ctx_enabled(std::string vhost) = 0;
     virtual bool get_hls_ts_ctx_enabled(std::string vhost) = 0;
+    // The maximum media duration of startup audio retained before the first decodable video.
+    virtual srs_utime_t get_hls_startup_audio_max_duration(std::string vhost) = 0;
+    // The first-video deadline of TS HLS startup protection; 0 keeps the original policy.
+    virtual srs_utime_t get_hls_startup_video_timeout(std::string vhost) = 0;
     virtual bool get_hls_master_m3u8_path_relative(std::string vhost) = 0;
     virtual bool get_hls_recover(std::string vhost) = 0;
     virtual bool get_dash_enabled(std::string vhost) = 0;
@@ -1403,6 +1407,12 @@ public:
     // Whether enable session for ts file.
     // The ts file including .ts file for MPEG-ts segment, .m4s file and init.mp4 file for fmp4 segment.
     virtual bool get_hls_ts_ctx_enabled(std::string vhost);
+    // Get the maximum media duration of startup audio retained before the first decodable video,
+    // when the TS HLS startup video protection is enabled.
+    virtual srs_utime_t get_hls_startup_audio_max_duration(std::string vhost);
+    // Get the first-video deadline of TS HLS startup protection. Zero disables the protection and
+    // keeps the original startup policy. A positive value is an interval from publish start.
+    virtual srs_utime_t get_hls_startup_video_timeout(std::string vhost);
     // Whether use relative path for media playlist URL in HLS master playlist.
     // When on, uses relative path (e.g., "livestream.m3u8?hls_ctx=xxx").
     // When off, uses absolute path (e.g., "/live/livestream.m3u8?hls_ctx=xxx").

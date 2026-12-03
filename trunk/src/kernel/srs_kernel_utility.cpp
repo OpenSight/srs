@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -57,6 +58,19 @@ srs_utime_t srs_time_since_startup()
     }
 
     return _srs_system_time_startup_time;
+}
+
+srs_utime_t srs_time_monotonic()
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (srs_utime_t)ts.tv_sec * SRS_UTIME_SECONDS + (srs_utime_t)ts.tv_nsec / 1000;
+    }
+#endif
+
+    // Fall back to the wall clock only when the platform has no monotonic clock.
+    return srs_time_now_realtime();
 }
 
 // For utest to mock it.

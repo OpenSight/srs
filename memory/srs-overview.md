@@ -171,6 +171,7 @@ About the features supported by SRS.
 - **WebRTC** — SRS is also a WebRTC server, supporting WHIP for publishing and WHEP for playing streams. SRS is an SFU (Selective Forwarding Unit) server. It does not support TURN. It does not support P2P for WebRTC. v4.0, 2020-03
 - **RTSP** — SRS only supports playing RTSP streams. Currently it only supports converting RTMP to RTSP. v7.0, 2025-07
 - **HLS** — SRS supports converting RTMP to HLS. HLS is the best compatibility protocol, supported by all platforms, all browsers, and all operating systems. v1.0, 2013
+- **HLS Startup Video Protection** — This OpenSight fork can hold the first TS HLS segment until a decodable AVC/HEVC keyframe arrives, retaining and trimming the startup AAC instead of listing a pure-audio first entry. Per-vhost `hls_startup_video_timeout` (seconds, 0 disables) triggers the deadline alarm and drops the cached wait data while the same publish continues waiting for a late keyframe; `hls_startup_audio_max_duration` bounds the retained AAC. v7.0, 2026-12
 - **MPEG-DASH** — SRS supports converting RTMP to DASH. DASH is similar to HLS, but not as widely supported by platforms as HLS. v5.0, 2022-11
 - **HTTP-FLV** — SRS supports converting RTMP to HTTP-FLV. FLV is a similar protocol to RTMP. FLV is CDN friendly. However, FLV is not supported by iPhone. v2.0, 2015-01
 - **GB28181** — SRS supports publishing streams using GB28181. SRS only supports TCP transport. SRS requires an external SIP server [srs-sip](https://github.com/ossrs/srs-sip). v5.0, 2022-10

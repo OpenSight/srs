@@ -1597,6 +1597,81 @@ VOID TEST(ConfigMainTest, CheckConf_vhost_hls)
     }
 }
 
+VOID TEST(ConfigMainTest, CheckConf_hls_startup)
+{
+    srs_error_t err;
+
+    // Old configurations without these keys keep the defaults: 2s of startup audio and no
+    // first-video timeout, so the original startup policy is unchanged.
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{enabled on;}}"));
+        EXPECT_EQ(2 * SRS_UTIME_SECONDS, conf.get_hls_startup_audio_max_duration("v"));
+        EXPECT_EQ(0, conf.get_hls_startup_video_timeout("v"));
+    }
+
+    // Explicit values are read per vhost.
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{hls_startup_audio_max_duration 2.5;hls_startup_video_timeout 10;}}"));
+        EXPECT_EQ(2500 * SRS_UTIME_MILLISECONDS, conf.get_hls_startup_audio_max_duration("v"));
+        EXPECT_EQ(10 * SRS_UTIME_SECONDS, conf.get_hls_startup_video_timeout("v"));
+    }
+
+    // Another vhost gets its own values.
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost a{hls{hls_startup_video_timeout 4;}}vhost b{hls{hls_startup_video_timeout 8;}}"));
+        EXPECT_EQ(4 * SRS_UTIME_SECONDS, conf.get_hls_startup_video_timeout("a"));
+        EXPECT_EQ(8 * SRS_UTIME_SECONDS, conf.get_hls_startup_video_timeout("b"));
+    }
+
+    // Illegal values are rejected instead of silently becoming a default: negative, partial,
+    // non-finite, empty and block forms.
+    const char *invalid[] = {
+        "vhost v{hls{hls_startup_video_timeout -1;}}",
+        "vhost v{hls{hls_startup_video_timeout 2x;}}",
+        "vhost v{hls{hls_startup_video_timeout nan;}}",
+        "vhost v{hls{hls_startup_video_timeout inf;}}",
+        "vhost v{hls{hls_startup_video_timeout -inf;}}",
+        "vhost v{hls{hls_startup_video_timeout 1e300;}}",
+        "vhost v{hls{hls_startup_video_timeout 9223372036854.8;}}",
+        "vhost v{hls{hls_startup_video_timeout;}}",
+        "vhost v{hls{hls_startup_video_timeout 1{foo on;} }}",
+        "vhost v{hls{hls_startup_audio_max_duration -2.0;}}",
+        "vhost v{hls{hls_startup_audio_max_duration 1.0s;}}",
+        "vhost v{hls{hls_startup_audio_max_duration nan;}}",
+        "vhost v{hls{hls_startup_audio_max_duration 1e300;}}",
+        "vhost v{hls{hls_startup_audio_max_duration;}}",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        SCOPED_TRACE(std::string("invalid case: ") + invalid[i]);
+        MockSrsConfig conf;
+        HELPER_ASSERT_FAILED(conf.mock_parse(_MIN_OK_CONF + std::string(invalid[i])));
+    }
+
+    // Zero is a legal value: it disables the timeout and drops all startup audio under protection.
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{hls_startup_audio_max_duration 0;hls_startup_video_timeout 0;}}"));
+        EXPECT_EQ(0, conf.get_hls_startup_audio_max_duration("v"));
+        EXPECT_EQ(0, conf.get_hls_startup_video_timeout("v"));
+    }
+
+    // The microsecond conversion rounds to the nearest value and checks the integer range after
+    // rounding: 0.6us becomes 1us, while 0.4us becomes 0.
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{hls_startup_video_timeout 0.0000006;}}"));
+        EXPECT_EQ(1, conf.get_hls_startup_video_timeout("v"));
+    }
+    if (true) {
+        MockSrsConfig conf;
+        HELPER_ASSERT_SUCCESS(conf.mock_parse(_MIN_OK_CONF "vhost v{hls{hls_startup_video_timeout 0.0000004;}}"));
+        EXPECT_EQ(0, conf.get_hls_startup_video_timeout("v"));
+    }
+}
+
 VOID TEST(ConfigMainTest, CheckConf_hooks)
 {
     srs_error_t err;
@@ -5170,6 +5245,12 @@ VOID TEST(ConfigEnvTest, CheckEnvValuesHls)
 
         SrsSetEnvConfig(conf, hls_dispose, "SRS_VHOST_HLS_HLS_DISPOSE", "10");
         EXPECT_EQ(10 * SRS_UTIME_SECONDS, conf.get_hls_dispose("__defaultVhost__"));
+
+        SrsSetEnvConfig(conf, hls_startup_audio_max_duration, "SRS_VHOST_HLS_HLS_STARTUP_AUDIO_MAX_DURATION", "2.5");
+        EXPECT_EQ(2500 * SRS_UTIME_MILLISECONDS, conf.get_hls_startup_audio_max_duration("__defaultVhost__"));
+
+        SrsSetEnvConfig(conf, hls_startup_video_timeout, "SRS_VHOST_HLS_HLS_STARTUP_VIDEO_TIMEOUT", "10");
+        EXPECT_EQ(10 * SRS_UTIME_SECONDS, conf.get_hls_startup_video_timeout("__defaultVhost__"));
 
         SrsSetEnvConfig(conf, hls_nb_notify, "SRS_VHOST_HLS_HLS_NB_NOTIFY", "50");
         EXPECT_EQ(50, conf.get_vhost_hls_nb_notify("__defaultVhost__"));

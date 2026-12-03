@@ -27,6 +27,9 @@ extern srs_utime_t srs_time_now_cached();
 extern srs_utime_t srs_time_since_startup();
 // A daemon st-thread updates it.
 extern srs_utime_t srs_time_now_realtime();
+// Get current monotonic time, which never jumps with the wall clock. Use it for deadlines that
+// measure an elapsed interval, such as the HLS startup video timeout.
+extern srs_utime_t srs_time_monotonic();
 
 // For utest to mock it.
 #include <sys/time.h>

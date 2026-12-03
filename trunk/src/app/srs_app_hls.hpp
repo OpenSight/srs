@@ -21,6 +21,7 @@
 
 class SrsFormat;
 class SrsMediaPacket;
+class SrsParsedVideoPacket;
 class SrsAmf0Object;
 class SrsRtmpJitter;
 class SrsTsContextWriter;
@@ -229,9 +230,20 @@ public:
     virtual bool is_segment_overflow() = 0;
     virtual bool is_segment_absolutely_overflow() = 0;
     virtual bool wait_keyframe() = 0;
+    // Whether a segment of this publish is already listed in the playlist. Recovered entries from a
+    // previous publish do not count.
+    virtual bool has_published_segment() = 0;
+    // Whether video media was actually written into a segment of this publish. A flush that reports
+    // success without an open segment does not count.
+    virtual bool has_written_video() = 0;
+    // Whether a segment is currently open for writing.
+    virtual bool is_segment_open() = 0;
+    // Discard the current unlisted segment when it already holds audio written before any video, so
+    // it can never be listed as a pure-audio entry, and open a fresh one. Returns whether discarded.
+    virtual bool discard_unlisted_audio() = 0;
 
 public:
-    virtual srs_error_t on_publish(ISrsRequest *req) = 0;
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true) = 0;
     virtual srs_error_t on_unpublish() = 0;
     virtual srs_error_t update_config(ISrsRequest *r, std::string entry_prefix,
                                       std::string path, std::string m3u8_file, std::string ts_file,
@@ -356,6 +368,9 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // Whether the last published segment was audio-only. The first video-bearing segment after it starts a new track
     // set and needs a discontinuity, even when it is opened empty after a normal reap.
     bool last_segment_audio_only_;
+    // Whether any segment of this publish has been listed, so startup protection must not arm. Reset
+    // on publish, not by a recovered playlist from a previous publish.
+    bool published_in_publish_;
 
 public:
     SrsHlsMuxer();
@@ -379,8 +394,9 @@ public:
 public:
     // Initialize the hls muxer.
     virtual srs_error_t initialize();
-    // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req);
+    // When publish or unpublish stream. An internal publish is a reload or resume of the same
+    // publisher, so it keeps the publish's listed-segment history.
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
     virtual srs_error_t on_unpublish();
     // When publish, update the config for muxer.
     virtual srs_error_t update_config(ISrsRequest *r, std::string entry_prefix,
@@ -418,6 +434,12 @@ public:
     // Whether segment absolutely overflow, for pure audio to reap segment,
     // that is whether the current segment duration>=2*(the segment in config)
     virtual bool is_segment_absolutely_overflow();
+    // Whether a segment of this publish is already listed in the playlist.
+    virtual bool has_published_segment();
+    // Whether video media was actually written into a segment of this publish.
+    virtual bool has_written_video();
+    // Discard the current unlisted audio-only segment and open a fresh one.
+    virtual bool discard_unlisted_audio();
 
 public:
     // Whether current hls muxer is pure audio mode.
@@ -653,11 +675,26 @@ public:
 public:
     virtual srs_error_t initialize() = 0;
     virtual void dispose() = 0;
-    // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req) = 0;
-    virtual srs_error_t on_unpublish() = 0;
+    // When publish or unpublish stream. An external publish is the publisher's own publish event:
+    // it owns the publish epoch and pins the per-publish settings. An internal publish is an HLS
+    // reload or a resume after an idle dispose of the same publisher, so it keeps that epoch.
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true) = 0;
+    virtual srs_error_t on_unpublish(bool external_publish = true) = 0;
+    // As an idle dispose may have suspended the HLS and left enabled false, a true external
+    // disconnect still ends this publisher's epoch without repeating media teardown or dispose.
+    virtual void on_external_disconnect() = 0;
+    // Keep the publish start, context id and startup settings of a deferred external publish that
+    // the periodic cycle or a media callback starts later. The shared publish path has no way to
+    // know when the source accepted it, so it passes those values here after the epoch started.
+    // Controllers without a timed publish epoch ignore it.
+    virtual void use_pending_publish_epoch(srs_utime_t start, std::string cid, srs_utime_t audio_max_duration,
+                                           srs_utime_t video_timeout)
+    {
+    }
 
 public:
+    // Regular periodic handling, for deadlines that must fire even without new media.
+    virtual srs_error_t cycle() = 0;
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format) = 0;
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format) = 0;
 
@@ -729,6 +766,30 @@ SRS_DECLARE_PRIVATE: // clang-format on
     int64_t startup_audio_max_dts_;
     size_t startup_audio_bytes_;
 
+// clang-format off
+    SRS_DECLARE_PRIVATE: // clang-format on
+    // The settings of this publish, fixed at on_publish. The timeout is 0 when protection is off.
+    srs_utime_t startup_video_timeout_;
+    srs_utime_t startup_audio_max_duration_;
+    // The publish start and stream URL, for the structured timeout and recovery alarms.
+    srs_utime_t startup_publish_start_;
+    std::string startup_stream_url_;
+    // The trace identifier captured at the external publish. The timer coroutine and the publisher
+    // coroutine have different context ids, so the alarms use the publisher's own id.
+    std::string startup_publish_cid_;
+    // Whether this publish has a valid video config header and no listed segment yet, so audio is
+    // retained and never published as a pure-audio first segment until a decodable video arrives.
+    bool startup_video_protect_;
+    // The codec and config bytes of the video sequence header that armed the wait. A different
+    // config while waiting replaces the pre-change retained data instead of mixing both.
+    std::string startup_video_config_;
+    // Whether the first-frame deadline alarm was logged once for this publish.
+    bool startup_video_timeout_logged_;
+    // Whether the deadline passed, so a later keyframe logs its recovery with its media time.
+    bool startup_video_timed_out_;
+    // Whether the first decodable video was written into a segment of this publish.
+    bool startup_video_written_;
+
 public:
     SrsHlsController();
     virtual ~SrsHlsController();
@@ -736,6 +797,7 @@ public:
 public:
     virtual srs_error_t initialize();
     virtual void dispose();
+    virtual srs_error_t cycle();
     virtual int sequence_no();
     virtual std::string ts_url();
     virtual srs_utime_t duration();
@@ -743,8 +805,14 @@ public:
 
 public:
     // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req);
-    virtual srs_error_t on_unpublish();
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
+    virtual srs_error_t on_unpublish(bool external_publish = true);
+    // End the epoch of an external disconnect after an idle dispose suspended the HLS.
+    virtual void on_external_disconnect();
+    // Adopt the accepted publish's own monotonic start, publisher id and startup settings for the
+    // timed epoch.
+    virtual void use_pending_publish_epoch(srs_utime_t start, std::string cid, srs_utime_t audio_max_duration,
+                                           srs_utime_t video_timeout);
     // When get sequence header,
     // must write a #EXT-X-DISCONTINUITY to m3u8.
     // @see: hls-m3u8-draft-pantos-http-live-streaming-12.txt
@@ -765,6 +833,40 @@ SRS_DECLARE_PRIVATE: // clang-format on
 
 // clang-format off
 SRS_DECLARE_PRIVATE: // clang-format on
+    // Reset the startup video protection state of a new or ended publish.
+    virtual void reset_startup_video();
+    // Arm the protection at a valid video config header of this publish. Discard any audio already
+    // written into the unlisted segment and keep retaining the audio that is still unwritten.
+    virtual void arm_startup_video();
+    // Whether a video config header of this publish may arm the protection.
+    virtual bool can_arm_startup_video();
+    // Whether the video packet on this format carries a structurally usable AVC avcC or HEVC hvcC
+    // decoder configuration, not only nonempty extra bytes.
+    virtual bool is_usable_video_config(SrsFormat *format);
+    // The codec and config bytes of a video sequence header, to tell a duplicate from a change.
+    virtual std::string video_config_identity(SrsFormat *format);
+    // Discard the in-progress temporary segment and open a fresh one for later media. Published
+    // history is untouched.
+    virtual void reopen_after_discard();
+    // Enforce the first-frame deadline on the monotonic publish clock. Returns true when this call
+    // is the one that observed the deadline and discarded the unpublished startup data.
+    virtual bool check_startup_video_deadline();
+    // Check whether this frame is a real AVC IDR or HEVC IRAP with media payload. A config header,
+    // an ordinary frame or a lone FLV keyframe flag is not enough.
+    virtual bool is_startup_video_frame(SrsParsedVideoPacket *frame, SrsFormat *format);
+    // Remove retained startup audio too far from the actual keyframe media time, preserving the
+    // timestamps and order of the audio that remains.
+    virtual void trim_startup_audio_for_video(int64_t video_dts);
+    // Evict the oldest retained startup audio until both the media-span and byte bounds hold.
+    virtual void evict_startup_audio();
+    // Recompute the retained media-span and byte tracking from the groups and the pending aggregate.
+    virtual void recompute_startup_audio_tracking();
+    // Add one retained message to the media-span and byte tracking.
+    virtual void add_startup_audio_tracking(SrsTsMessage *msg);
+    // The startup audio media-span bound in 90kHz ticks for this publish.
+    virtual int64_t startup_audio_max_duration_ticks();
+    // Free the retained startup audio of a publisher that ended, without publishing it.
+    virtual void discard_startup_audio();
     // Free the retained startup audio and reset its tracking, as a new publish and dispose do.
     virtual void reset_startup_audio();
     // Reset only the media-span and byte tracking, after the retained audio is handed to the flow.
@@ -829,9 +931,13 @@ public:
 public:
     virtual srs_error_t initialize();
     virtual void dispose();
+    // The startup video deadline only applies to TS HLS, so fMP4 has no periodic work.
+    virtual srs_error_t cycle();
     // When publish or unpublish stream.
-    virtual srs_error_t on_publish(ISrsRequest *req);
-    virtual srs_error_t on_unpublish();
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
+    virtual srs_error_t on_unpublish(bool external_publish = true);
+    // fMP4 has no startup video deadline or publish epoch to release.
+    virtual void on_external_disconnect();
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format);
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format);
 
@@ -887,6 +993,28 @@ SRS_DECLARE_PRIVATE: // clang-format on
     // Whether the HLS is suspended: hls_dispose disposed it while the stream
     // is still published, so the next media resumes it.
     bool suspended_;
+    // Whether this publisher left with a true external disconnect. It may interleave with the
+    // internal idle dispose while on_unpublish(false) yields in the async worker stop/join, so the
+    // cycle must not suspend the HLS for a publisher that is gone.
+    bool external_disconnect_;
+    // Whether the controller epoch of that disconnect still needs to be released by the in-flight
+    // internal teardown. It is cleared exactly once, by that teardown or by a later external call.
+    bool external_disconnect_pending_;
+    // Whether a true external publish was accepted while the previous publisher's teardown or
+    // muxer disposal still owned the controller. The source can accept it because the previous
+    // publisher's own unpublish completed, but HLS must start it only after that internal work
+    // returns and give it its own epoch. A pending publisher that leaves before then is cancelled.
+    bool pending_publish_;
+    // The monotonic start, publisher context id and startup settings recorded when the source
+    // accepted that pending external publish. Its epoch keeps the publisher's own clock, alarms and
+    // pinned configuration even when a later cycle starts it after the global config changed.
+    srs_utime_t pending_publish_start_;
+    std::string pending_publish_cid_;
+    srs_utime_t pending_publish_audio_max_duration_;
+    srs_utime_t pending_publish_video_timeout_;
+    // Whether the muxer is being disposed after an internal teardown. Media during the disposal must
+    // not start a pending publish against the muxer that is going away.
+    bool disposing_;
     // Whether requires HLS to do reload asynchronously.
     bool async_reload_;
     bool reloading_;
@@ -912,6 +1040,13 @@ SRS_DECLARE_PRIVATE: // clang-format on
     srs_error_t do_reload(int *reloading, int *reloaded, int *refreshed);
     // Start the HLS again for the media of a stream disposed while published.
     srs_error_t resume();
+    // Start an accepted external publish that waited for the old epoch's teardown or disposal to
+    // finish. It starts a fresh epoch and replays the new publisher's cached sequence headers.
+    srs_error_t start_pending_publish();
+    // Publish or unpublish the controller. An external event is the publisher's own publish;
+    // internal events are a reload or the dispose/resume of the same publisher.
+    srs_error_t publish_controller(bool external_publish);
+    void unpublish_controller(bool external_publish);
 
 public:
     virtual void dispose();

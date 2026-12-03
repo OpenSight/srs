@@ -152,9 +152,25 @@ public:
     int dispose_count_;
     int on_publish_count_;
     int on_unpublish_count_;
+    // An external disconnect while the HLS was suspended by an idle dispose ends the epoch without
+    // another media teardown.
+    int on_external_disconnect_count_;
+    // When set, an internal on_unpublish reenters the HLS external unpublish once, modeling a
+    // publisher disconnect that interleaves while the internal teardown yields in the worker.
+    SrsHls *reenter_unpublish_hls_;
+    // When set, an internal on_unpublish models the full handoff: the old publisher disconnects,
+    // the source accepts a new publisher at the same URL, and optionally that new publisher leaves
+    // again before the internal teardown returns.
+    SrsHls *reenter_handoff_hls_;
+    bool reenter_handoff_pending_unpublish_;
+    // Whether the last controller publish or unpublish came from the publisher itself rather than
+    // from an HLS-internal reload or dispose/resume.
+    bool on_publish_external_;
+    bool on_unpublish_external_;
     int write_audio_count_;
     int write_video_count_;
     int on_sequence_header_count_;
+    int cycle_count_;
     srs_error_t initialize_error_;
     srs_error_t on_publish_error_;
     srs_error_t on_unpublish_error_;
@@ -164,8 +180,10 @@ public:
     virtual ~MockHlsController();
     virtual srs_error_t initialize();
     virtual void dispose();
-    virtual srs_error_t on_publish(ISrsRequest *req);
-    virtual srs_error_t on_unpublish();
+    virtual srs_error_t on_publish(ISrsRequest *req, bool external_publish = true);
+    virtual srs_error_t on_unpublish(bool external_publish = true);
+    virtual void on_external_disconnect();
+    virtual srs_error_t cycle();
     virtual srs_error_t write_audio(SrsMediaPacket *shared_audio, SrsFormat *format);
     virtual srs_error_t write_video(SrsMediaPacket *shared_video, SrsFormat *format);
     virtual srs_error_t on_sequence_header(SrsMediaPacket *msg, SrsFormat *format);

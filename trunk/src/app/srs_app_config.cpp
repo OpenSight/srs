@@ -87,6 +87,51 @@ const char *_srs_version = "XCORE-" RTMP_SIG_SRS_SERVER;
 #define SRS_OVERWRITE_BY_ENV_FLOAT_MILLISECONDS(key) \
     if (!srs_getenv(key).empty())                    \
     return srs_utime_t(::atof(srs_getenv(key).c_str()) * SRS_UTIME_MILLISECONDS)
+
+// Parse a non-negative seconds value strictly: the whole argument must be a number, it must be
+// finite, and it must convert to srs_utime_t without overflow. Reject partial numbers, NaN/Inf,
+// negative values, surrounding whitespace and values too large for internal time.
+static bool srs_config_parse_seconds_strict(const std::string &value, srs_utime_t *us)
+{
+    if (value.empty() || value.find_first_of(" \t\r\n") != std::string::npos) {
+        return false;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    double seconds = ::strtod(value.c_str(), &end);
+    if (errno == ERANGE || end == value.c_str() || *end != '\0') {
+        return false;
+    }
+    // A NaN is the only value not equal to itself; the infinity cases fall out of the negative
+    // and upper-bound checks. This uses no C++11 <cmath> function, so the C++98 build does not
+    // depend on a libstdc++ extension.
+    if (seconds != seconds || seconds < 0) {
+        return false;
+    }
+
+    // Reject values too large for srs_utime_t before scaling. The conservative decimal bound keeps
+    // every accepted value below 2^63 microseconds even after rounding.
+    if (seconds > 9223372036853.0) {
+        return false;
+    }
+
+    // Do the scaling and range check in long double, so a value just below the int64 limit cannot
+    // round up to 2^63 and make the integer conversion undefined.
+    long double usecs = (long double)seconds * (long double)SRS_UTIME_SECONDS;
+    long double rounded = usecs + 0.5L;
+    if (rounded > (long double)0x7fffffffffffffffLL) {
+        return false;
+    }
+
+    srs_utime_t result = (srs_utime_t)rounded;
+    if (result < 0) {
+        return false;
+    }
+
+    *us = result;
+    return true;
+}
 #define SRS_OVERWRITE_BY_ENV_DIRECTIVE(key)                                    \
     {                                                                          \
         SrsConfDirective *dir = env_cache_->get(key);                          \
@@ -2286,8 +2331,24 @@ srs_error_t SrsConfig::check_normal_config()
             } else if (n == "hls") {
                 for (int j = 0; j < (int)conf->directives_.size(); j++) {
                     string m = conf->at(j)->name_;
-                    if (m != "enabled" && m != "hls_entry_prefix" && m != "hls_path" && m != "hls_fragment" && m != "hls_window" && m != "hls_on_error" && m != "hls_storage" && m != "hls_mount" && m != "hls_td_ratio" && m != "hls_aof_ratio" && m != "hls_acodec" && m != "hls_vcodec" && m != "hls_m3u8_file" && m != "hls_ts_file" && m != "hls_ts_floor" && m != "hls_cleanup" && m != "hls_nb_notify" && m != "hls_wait_keyframe" && m != "hls_dispose" && m != "hls_keys" && m != "hls_fragments_per_key" && m != "hls_key_file" && m != "hls_key_file_path" && m != "hls_key_url" && m != "hls_dts_directly" && m != "hls_ctx" && m != "hls_ts_ctx" && m != "hls_use_fmp4" && m != "hls_fmp4_file" && m != "hls_init_file" && m != "hls_recover" && m != "hls_master_m3u8_path_relative") {
+                    if (m != "enabled" && m != "hls_entry_prefix" && m != "hls_path" && m != "hls_fragment" && m != "hls_window" && m != "hls_on_error" && m != "hls_storage" && m != "hls_mount" && m != "hls_td_ratio" && m != "hls_aof_ratio" && m != "hls_acodec" && m != "hls_vcodec" && m != "hls_m3u8_file" && m != "hls_ts_file" && m != "hls_ts_floor" && m != "hls_cleanup" && m != "hls_nb_notify" && m != "hls_wait_keyframe" && m != "hls_dispose" && m != "hls_keys" && m != "hls_fragments_per_key" && m != "hls_key_file" && m != "hls_key_file_path" && m != "hls_key_url" && m != "hls_dts_directly" && m != "hls_ctx" && m != "hls_ts_ctx" && m != "hls_use_fmp4" && m != "hls_fmp4_file" && m != "hls_init_file" && m != "hls_recover" && m != "hls_master_m3u8_path_relative" && m != "hls_startup_audio_max_duration" && m != "hls_startup_video_timeout") {
                         return srs_error_new(ERROR_SYSTEM_CONFIG_INVALID, "illegal vhost.hls.%s of %s", m.c_str(), vhost->arg0().c_str());
+                    }
+
+                    // The startup audio bound and the first-video deadline are seconds. Reject an
+                    // incomplete, non-finite, negative or unconvertible value instead of silently
+                    // treating it as a default.
+                    if (m == "hls_startup_audio_max_duration" || m == "hls_startup_video_timeout") {
+                        SrsConfDirective *dir = conf->at(j);
+                        if (dir->args_.size() != 1 || !dir->directives_.empty()) {
+                            return srs_error_new(ERROR_SYSTEM_CONFIG_INVALID, "invalid vhost.hls.%s of %s, should be one non-negative number of seconds",
+                                                 m.c_str(), vhost->arg0().c_str());
+                        }
+                        srs_utime_t value = 0;
+                        if (!srs_config_parse_seconds_strict(dir->arg0(), &value)) {
+                            return srs_error_new(ERROR_SYSTEM_CONFIG_INVALID, "invalid vhost.hls.%s=%s of %s, should be a finite non-negative number of seconds",
+                                                 m.c_str(), dir->arg0().c_str(), vhost->arg0().c_str());
+                        }
                     }
 
                     // TODO: FIXME: remove it in future.
@@ -6747,6 +6808,74 @@ bool SrsConfig::get_hls_ts_ctx_enabled(std::string vhost)
     }
 
     return SRS_CONF_PREFER_TRUE(conf->arg0());
+}
+
+srs_utime_t SrsConfig::get_hls_startup_audio_max_duration(string vhost)
+{
+    static srs_utime_t DEFAULT = 2 * SRS_UTIME_SECONDS;
+
+    // Overwrite by env SRS_VHOST_HLS_HLS_STARTUP_AUDIO_MAX_DURATION. An illegal value is rejected
+    // and the default is kept.
+    std::string env = srs_getenv("srs.vhost.hls.hls_startup_audio_max_duration");
+    if (!env.empty()) {
+        srs_utime_t v = DEFAULT;
+        if (srs_config_parse_seconds_strict(env, &v)) {
+            return v;
+        }
+        srs_warn("ignore illegal env hls_startup_audio_max_duration=%s", env.c_str());
+        return DEFAULT;
+    }
+
+    SrsConfDirective *conf = get_hls(vhost);
+    if (!conf) {
+        return DEFAULT;
+    }
+
+    conf = conf->get("hls_startup_audio_max_duration");
+    if (!conf || conf->arg0().empty()) {
+        return DEFAULT;
+    }
+
+    srs_utime_t v = DEFAULT;
+    if (!srs_config_parse_seconds_strict(conf->arg0(), &v)) {
+        return DEFAULT;
+    }
+    return v;
+}
+
+srs_utime_t SrsConfig::get_hls_startup_video_timeout(string vhost)
+{
+    // Zero keeps the original startup policy; a positive value enables TS HLS startup protection
+    // for that many seconds from the publish start.
+    static srs_utime_t DEFAULT = 0;
+
+    // Overwrite by env SRS_VHOST_HLS_HLS_STARTUP_VIDEO_TIMEOUT. An illegal value is rejected and
+    // the protection stays disabled.
+    std::string env = srs_getenv("srs.vhost.hls.hls_startup_video_timeout");
+    if (!env.empty()) {
+        srs_utime_t v = DEFAULT;
+        if (srs_config_parse_seconds_strict(env, &v)) {
+            return v;
+        }
+        srs_warn("ignore illegal env hls_startup_video_timeout=%s", env.c_str());
+        return DEFAULT;
+    }
+
+    SrsConfDirective *conf = get_hls(vhost);
+    if (!conf) {
+        return DEFAULT;
+    }
+
+    conf = conf->get("hls_startup_video_timeout");
+    if (!conf || conf->arg0().empty()) {
+        return DEFAULT;
+    }
+
+    srs_utime_t v = DEFAULT;
+    if (!srs_config_parse_seconds_strict(conf->arg0(), &v)) {
+        return DEFAULT;
+    }
+    return v;
 }
 
 bool SrsConfig::get_hls_cleanup(string vhost)
