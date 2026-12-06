@@ -187,7 +187,8 @@ class TLSStub:
 
 
 def run_script(
-    root, primary, vault, *args, env_extra=None, record=None, cli_mirrors=True,
+    root, primary, vault, *args, env_extra=None, record=None,
+    cli_mirrors=True, config=True,
 ):
     environment = os.environ.copy()
     for name in (
@@ -199,11 +200,10 @@ def run_script(
     environment["SSL_CERT_FILE"] = str(tls_certificate()["cert"])
     if env_extra:
         environment.update(env_extra)
-    command = [
-        sys.executable, str(SCRIPT),
-        "--config", str(CONFIG),
-        "--root", str(root),
-    ]
+    command = [sys.executable, str(SCRIPT)]
+    if config:
+        command += ["--config", str(CONFIG)]
+    command += ["--root", str(root)]
     if cli_mirrors:
         command += ["--mirror", primary, "--vault-mirror", vault]
     if record is not None:
@@ -471,6 +471,20 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         self.assert_managed(self.root, stub.url("almalinux"))
         self.assertEqual(self.read_record()["source"], "active")
 
+    def test_empty_repo_config_environment_uses_default(self):
+        mirror = "https://mirrors.example.invalid/almalinux"
+        result = run_script(
+            self.root, mirror, mirror,
+            "--no-verify",
+            env_extra={"REPO_CONFIG": ""},
+            config=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            repo_file(self.root, "almalinux-baseos.repo")["baseos"]["baseurl"],
+            f"{mirror}/10.2/BaseOS/x86_64_v2/os/",
+        )
+
     def test_cli_mirror_overrides_environment(self):
         stub = TLSStub(default=200)
         self.addCleanup(stub.close)
@@ -722,6 +736,48 @@ class BaselineVerifierTests(unittest.TestCase):
         result = self.run_verifier()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing", result.stderr)
+
+    def test_rejects_disabled_baseos_or_appstream(self):
+        for repo, section in (
+            ("almalinux-baseos.repo", "baseos"),
+            ("almalinux-appstream.repo", "appstream"),
+        ):
+            with self.subTest(section=section):
+                path = self.root / "etc/yum.repos.d" / repo
+                original = path.read_text(encoding="utf-8")
+                path.write_text(
+                    original.replace("enabled=1", "enabled=0", 1),
+                    encoding="utf-8",
+                )
+                result = self.run_verifier()
+                path.write_text(original, encoding="utf-8")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must be enabled", result.stderr)
+
+    def test_recognizes_boolean_enabled_values(self):
+        path = self.root / "etc/yum.repos.d/almalinux-highavailability.repo"
+        for enabled in ("Yes", "TRUE", "1"):
+            with self.subTest(enabled=enabled):
+                path.write_text(
+                    "[highavailability]\nname=highavailability\n"
+                    "mirrorlist=https://mirrors.almalinux.org/mirrorlist/ha\n"
+                    f"enabled={enabled}\n",
+                    encoding="utf-8",
+                )
+                result = self.run_verifier()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("mirrorlist", result.stderr)
+        for enabled in ("No", "FALSE", "0"):
+            with self.subTest(enabled=enabled):
+                path.write_text(
+                    "[highavailability]\nname=highavailability\n"
+                    "mirrorlist=https://mirrors.almalinux.org/mirrorlist/ha\n"
+                    f"enabled={enabled}\n",
+                    encoding="utf-8",
+                )
+                result = self.run_verifier()
+                self.assertEqual(result.returncode, 0, result.stderr)
+        path.unlink()
 
     def test_rejects_record_mirror_with_credentials(self):
         self.write_record(mirror="https://user:secret@example.invalid/almalinux")

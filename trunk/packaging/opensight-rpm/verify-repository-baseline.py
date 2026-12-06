@@ -19,6 +19,7 @@ import sys
 import urllib.parse
 
 VERSION_PATTERN = re.compile(r"10\.[0-9]+")
+REQUIRED_ENABLED_REPOSITORIES = ("baseos", "appstream")
 RECORD_FIELDS = (
     "schema_version",
     "distro",
@@ -137,6 +138,11 @@ def repository_sections(root: Path):
             yield path.name, section, config[section]
 
 
+def section_enabled(values) -> bool:
+    # DNF accepts 1/true/yes (case-insensitive) for a boolean enable flag.
+    return values.get("enabled", "1").strip().lower() in ("1", "true", "yes")
+
+
 def verify_repositories(root: Path, record: dict, arch: str, repositories: dict) -> None:
     version = record["version_id"]
     mirror = record["mirror"]
@@ -148,8 +154,10 @@ def verify_repositories(root: Path, record: dict, arch: str, repositories: dict)
     seen = set()
     for name, section, values in repository_sections(root):
         managed = section in expected_by_key
-        enabled = values.get("enabled", "1") == "1"
+        enabled = section_enabled(values)
         if managed:
+            if section in REQUIRED_ENABLED_REPOSITORIES and not enabled:
+                raise BaselineError(f"{name} {section} must be enabled")
             # Managed repositories are checked even when disabled: crb stays
             # enabled=0, but the Containerfile later runs dnf --enablerepo=crb,
             # so its fixed baseurl must already be correct.

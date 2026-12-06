@@ -67,8 +67,9 @@ SRS 自身生成 `-g -O0`，因此 RPM 构建不额外注入 `-O2`。源包中�
 
 `verify-repository-baseline.py` 取代了原先写死的 `10.2` 守卫：它校验
 `ID=almalinux`、`VERSION_ID` 符合 `10.<minor>`、glibc 为 `x86_64_v2`、
-仓库记录版本与 `VERSION_ID` 严格一致，且所有已启用仓库都是同一记录来源的
-精确 `x86_64_v2` 固定 `baseurl`，不存在浮动 `mirrorlist`/`metalink`。
+仓库记录版本与 `VERSION_ID` 严格一致，所有受管仓库（含默认禁用的 `crb`）
+都是同一记录来源的精确 `x86_64_v2` 固定 `baseurl`，`baseos` 与 `appstream`
+必须启用，且不存在浮动 `mirrorlist`/`metalink`。
 
 ## 发布版本与 OSS 路径
 
