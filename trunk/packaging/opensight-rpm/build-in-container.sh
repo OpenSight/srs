@@ -18,11 +18,6 @@ jobs=${1:?usage: build-in-container.sh <jobs>}
 : "${SRS_BUILD_LOCKED_IMAGE:?build-rpms.sh must pass SRS_BUILD_LOCKED_IMAGE}"
 : "${SRS_BUILD_BUILDER_IMAGE_ID:?build-rpms.sh must pass SRS_BUILD_BUILDER_IMAGE_ID}"
 : "${SRS_BUILD_BASE_MATCHES_LOCK:?build-rpms.sh must pass SRS_BUILD_BASE_MATCHES_LOCK}"
-: "${SRS_BUILD_REPO_SOURCE:?build-rpms.sh must pass SRS_BUILD_REPO_SOURCE}"
-: "${SRS_BUILD_REPO_MIRROR:?build-rpms.sh must pass SRS_BUILD_REPO_MIRROR}"
-: "${SRS_BUILD_REPO_VERSION_ID:?build-rpms.sh must pass SRS_BUILD_REPO_VERSION_ID}"
-: "${SRS_BUILD_REPO_ARCH:?build-rpms.sh must pass SRS_BUILD_REPO_ARCH}"
-: "${SRS_BUILD_REPO_VAULT_ALLOWED:?build-rpms.sh must pass SRS_BUILD_REPO_VAULT_ALLOWED}"
 : "${SRS_RELEASE_SRS6:?build-rpms.sh must pass SRS_RELEASE_SRS6}"
 : "${SRS_RELEASE_SRS7:?build-rpms.sh must pass SRS_RELEASE_SRS7}"
 : "${SRS_RELEASE_OVERRIDE:?build-rpms.sh must pass SRS_RELEASE_OVERRIDE}"
@@ -40,18 +35,14 @@ release7=$SRS_RELEASE_SRS7
 glibc_arch=$(rpm -q --qf '%{ARCH}' glibc)
 [[ $glibc_arch == x86_64_v2 ]] \
     || { echo "error: glibc arch is $glibc_arch, not x86_64_v2" >&2; exit 1; }
-[[ $SRS_BUILD_REPO_SOURCE == active || $SRS_BUILD_REPO_SOURCE == vault ]] \
-    || { echo "error: repository source is $SRS_BUILD_REPO_SOURCE, not active or vault" >&2; exit 1; }
-[[ $SRS_BUILD_REPO_VERSION_ID == "$VERSION_ID" ]] \
-    || { echo "error: repository record version $SRS_BUILD_REPO_VERSION_ID != build root $VERSION_ID" >&2; exit 1; }
-[[ $SRS_BUILD_REPO_ARCH == "$glibc_arch" ]] \
-    || { echo "error: repository record arch $SRS_BUILD_REPO_ARCH != glibc $glibc_arch" >&2; exit 1; }
-[[ $SRS_BUILD_REPO_VAULT_ALLOWED == true || $SRS_BUILD_REPO_VAULT_ALLOWED == false ]] \
-    || { echo "error: repository vault flag is $SRS_BUILD_REPO_VAULT_ALLOWED" >&2; exit 1; }
+# The record baked into this builder image is the single source of truth for
+# the repository origin; the verifier checks it against os-release, glibc and
+# every managed repository, including the disabled crb that dnf later enables.
+repo_record=/usr/lib/opensight/repo-source.json
 python3 -I "$packaging/verify-repository-baseline.py" \
     --root / \
     --config "$packaging/repos.lock.json" \
-    --record /usr/lib/opensight/repo-source.json \
+    --record "$repo_record" \
     --glibc-arch "$glibc_arch"
 
 export SRS_BUILD_OS_ID=${ID}
@@ -139,7 +130,8 @@ find "$top/RPMS" "$top/SRPMS" -type f -name '*.rpm' -exec cp '{}' "$stage"/ \;
 ( cd "$stage" && sha256sum *.rpm > SHA256SUMS )
 
 python3 - "$packaging/sources.lock.json" "$stage" \
-    "$release6" "$release7" "$locked6" "$locked7" "$SRS_RELEASE_OVERRIDE" <<'PY'
+    "$release6" "$release7" "$locked6" "$locked7" "$SRS_RELEASE_OVERRIDE" \
+    "$repo_record" <<'PY'
 import hashlib
 import json
 import os
@@ -149,6 +141,7 @@ import sys
 
 lock_path, stage = sys.argv[1], pathlib.Path(sys.argv[2])
 release6, release7, locked6, locked7, override = sys.argv[3:8]
+repository_record_path = sys.argv[8]
 lock = json.loads(pathlib.Path(lock_path).read_text(encoding="utf-8"))
 sources = lock["sources"]
 key_by_package = {entry["package"]: key for key, entry in sources.items()}
@@ -225,6 +218,16 @@ for key, entry in sources.items():
         "matches_lock": actual == locked_release[key],
     }
 
+with open(repository_record_path, encoding="utf-8") as handle:
+    repository = json.load(handle)
+repository_source = {
+    "source": repository["source"],
+    "mirror": repository["mirror"],
+    "version_id": repository["version_id"],
+    "arch": repository["arch"],
+    "vault_fallback_allowed": repository["vault_fallback_allowed"],
+}
+
 runtime = {
     "base_image": os.environ["SRS_BUILD_BASE_IMAGE"],
     "locked_base_image": os.environ["SRS_BUILD_LOCKED_IMAGE"],
@@ -236,15 +239,7 @@ runtime = {
         "VERSION_ID": os.environ["SRS_BUILD_OS_VERSION_ID"],
     },
     "glibc_arch": os.environ["SRS_BUILD_GLIBC_ARCH"],
-    "repository_source": {
-        "source": os.environ["SRS_BUILD_REPO_SOURCE"],
-        "mirror": os.environ["SRS_BUILD_REPO_MIRROR"],
-        "version_id": os.environ["SRS_BUILD_REPO_VERSION_ID"],
-        "arch": os.environ["SRS_BUILD_REPO_ARCH"],
-        "vault_fallback_allowed": (
-            os.environ["SRS_BUILD_REPO_VAULT_ALLOWED"] == "true"
-        ),
-    },
+    "repository_source": repository_source,
 }
 
 info = {

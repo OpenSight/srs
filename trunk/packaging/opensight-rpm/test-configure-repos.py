@@ -175,7 +175,7 @@ class TLSStub:
         self.thread = threading.Thread(target=server.serve_forever, daemon=True)
         self.thread.start()
 
-    def urls(self, tag):
+    def url(self, tag):
         return f"https://127.0.0.1:{self.port}/{tag}"
 
     def paths(self):
@@ -186,13 +186,16 @@ class TLSStub:
         self.server.server_close()
 
 
-def run_script(root, primary, vault, *args, env_extra=None, record=None):
+def run_script(
+    root, primary, vault, *args, env_extra=None, record=None, cli_mirrors=True,
+):
     environment = os.environ.copy()
     for name in (
         "MIRROR", "VAULT_MIRROR", "NO_VAULT", "REPO_CONFIG",
         "REPO_RECORD_OUT", "LVR_IMAGE_BUILD",
     ):
         environment.pop(name, None)
+    environment.pop("SSL_CERT_FILE", None)
     environment["SSL_CERT_FILE"] = str(tls_certificate()["cert"])
     if env_extra:
         environment.update(env_extra)
@@ -200,9 +203,9 @@ def run_script(root, primary, vault, *args, env_extra=None, record=None):
         sys.executable, str(SCRIPT),
         "--config", str(CONFIG),
         "--root", str(root),
-        "--mirror", primary,
-        "--vault-mirror", vault,
     ]
+    if cli_mirrors:
+        command += ["--mirror", primary, "--vault-mirror", vault]
     if record is not None:
         command += ["--record", str(record)]
     command += list(args)
@@ -265,11 +268,11 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         stub = TLSStub({"almalinux-vault": 404}, default=200)
         self.addCleanup(stub.close)
         result = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault"),
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
             record=self.record,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_managed(self.root, stub.urls("almalinux"))
+        self.assert_managed(self.root, stub.url("almalinux"))
         self.assertEqual(
             repo_file(self.root, "almalinux-crb.repo")["crb"]["enabled"], "0"
         )
@@ -280,7 +283,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         self.assertEqual(record["version_id"], "10.2")
         self.assertEqual(record["arch"], "x86_64_v2")
         self.assertEqual(record["source"], "active")
-        self.assertEqual(record["mirror"], stub.urls("almalinux"))
+        self.assertEqual(record["mirror"], stub.url("almalinux"))
         self.assertTrue(record["vault_fallback_allowed"])
         self.assertEqual(set(record), {
             "schema_version", "distro", "version_id", "arch", "source",
@@ -291,7 +294,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         stub = TLSStub(default=200)
         self.addCleanup(stub.close)
         result = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault"),
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
             "--enable-crb",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -306,17 +309,17 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         })
         self.addCleanup(stub.close)
         result = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault"),
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
             record=self.record,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_managed(self.root, stub.urls("almalinux-vault"))
+        self.assert_managed(self.root, stub.url("almalinux-vault"))
         self.assertIn("WARNING", result.stderr)
         self.assertIn("archived", result.stderr)
-        self.assertIn(stub.urls("almalinux-vault"), result.stderr)
+        self.assertIn(stub.url("almalinux-vault"), result.stderr)
         record = self.read_record()
         self.assertEqual(record["source"], "vault")
-        self.assertEqual(record["mirror"], stub.urls("almalinux-vault"))
+        self.assertEqual(record["mirror"], stub.url("almalinux-vault"))
 
     def test_no_vault_blocks_fallback_and_leaves_repo_untouched(self):
         stub = TLSStub({
@@ -328,7 +331,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
             self.root / "etc/yum.repos.d/almalinux-baseos.repo"
         ).read_bytes()
         result = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault"),
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
             "--no-vault",
         )
         self.assertNotEqual(result.returncode, 0)
@@ -349,7 +352,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         })
         self.addCleanup(stub.close)
         result = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault"),
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
             env_extra={"NO_VAULT": "1"},
         )
         self.assertNotEqual(result.returncode, 0)
@@ -365,7 +368,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
                     root / "etc/yum.repos.d/almalinux-baseos.repo"
                 ).read_bytes()
                 result = run_script(
-                    root, stub.urls("almalinux"), stub.urls("almalinux-vault")
+                    root, stub.url("almalinux"), stub.url("almalinux-vault")
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(str(status), result.stderr)
@@ -391,7 +394,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         stub = TLSStub(default=404)
         self.addCleanup(stub.close)
         result = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault")
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault")
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unavailable from both", result.stderr)
@@ -420,11 +423,72 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_managed(self.root, "https://127.0.0.1:1/almalinux")
 
+    def test_head_405_get_200_is_reachable(self):
+        stub = TLSStub(
+            head_status={"/almalinux/10.2/BaseOS": 405}, default=200
+        )
+        self.addCleanup(stub.close)
+        result = run_script(
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
+            record=self.record,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_record()["source"], "active")
+        self.assertTrue(any(
+            method == "GET" and "repomd.xml" in path
+            for method, path in stub.requests
+        ))
+
+    def test_head_405_get_206_is_reachable(self):
+        # A successful Range GET answers 206; it proves the index is readable
+        # exactly as 200 does and must not be rejected.
+        stub = TLSStub(
+            statuses={"/almalinux/10.2/BaseOS": 206},
+            head_status={"/almalinux/10.2/BaseOS": 405},
+            default=200,
+        )
+        self.addCleanup(stub.close)
+        result = run_script(
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
+            record=self.record,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_record()["source"], "active")
+
+    def test_environment_mirrors_and_record_out_are_used(self):
+        stub = TLSStub(default=200)
+        self.addCleanup(stub.close)
+        result = run_script(
+            self.root, None, None,
+            env_extra={
+                "MIRROR": stub.url("almalinux"),
+                "VAULT_MIRROR": stub.url("almalinux-vault"),
+                "REPO_RECORD_OUT": str(self.record),
+            },
+            cli_mirrors=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_managed(self.root, stub.url("almalinux"))
+        self.assertEqual(self.read_record()["source"], "active")
+
+    def test_cli_mirror_overrides_environment(self):
+        stub = TLSStub(default=200)
+        self.addCleanup(stub.close)
+        result = run_script(
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
+            env_extra={
+                "MIRROR": "https://127.0.0.1:1/wrong",
+                "VAULT_MIRROR": "https://127.0.0.1:1/wrong-vault",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_managed(self.root, stub.url("almalinux"))
+
     def test_record_and_repo_files_are_byte_deterministic(self):
         stub = TLSStub({"almalinux-vault": 404}, default=200)
         self.addCleanup(stub.close)
         first = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault"),
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
             record=self.tmp / "record-a.json",
         )
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -433,7 +497,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
             for path in (self.root / "etc/yum.repos.d").glob("*.repo")
         }
         second = run_script(
-            self.root, stub.urls("almalinux"), stub.urls("almalinux-vault"),
+            self.root, stub.url("almalinux"), stub.url("almalinux-vault"),
             record=self.tmp / "record-b.json",
         )
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -454,7 +518,7 @@ class ConfigureReposBehaviourTests(unittest.TestCase):
         stub = TLSStub(default=200)
         self.addCleanup(stub.close)
         result = run_script(
-            root, stub.urls("almalinux"), stub.urls("almalinux-vault")
+            root, stub.url("almalinux"), stub.url("almalinux-vault")
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("AlmaLinux", result.stderr)
@@ -638,6 +702,46 @@ class BaselineVerifierTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires x86_64_v2", result.stderr)
+
+    def test_rejects_disabled_managed_repo_with_wrong_baseurl(self):
+        # crb is enabled=0, but the Containerfile later runs dnf
+        # --enablerepo=crb, so its fixed baseurl must still be exact.
+        path = self.root / "etc/yum.repos.d/almalinux-crb.repo"
+        path.write_text(
+            "[crb]\nname=crb\n"
+            "baseurl=https://mirrors.aliyun.com/almalinux-vault/10.3/CRB/x86_64_v2/os/\n"
+            "enabled=0\n"
+        )
+        result = self.run_verifier()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("crb", result.stderr)
+        self.assertIn("does not match", result.stderr)
+
+    def test_rejects_missing_managed_repository(self):
+        (self.root / "etc/yum.repos.d/almalinux-crb.repo").unlink()
+        result = self.run_verifier()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing", result.stderr)
+
+    def test_rejects_record_mirror_with_credentials(self):
+        self.write_record(mirror="https://user:secret@example.invalid/almalinux")
+        result = self.run_verifier()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("credentials", result.stderr)
+
+    def test_rejects_policy_without_appstream(self):
+        policy = json.loads(CONFIG.read_text(encoding="utf-8"))
+        del policy["almalinux"]["repositories"]["appstream"]
+        custom = self.tmp / "policy.json"
+        custom.write_text(json.dumps(policy), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(VERIFY), "--root", str(self.root),
+             "--config", str(custom), "--record", str(self.record),
+             "--glibc-arch", "x86_64_v2"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("appstream", result.stderr)
 
     def test_rejects_non_almalinux_and_non_ten_root(self):
         (self.root / "etc/os-release").write_text('ID="fedora"\nVERSION_ID="10.2"\n')

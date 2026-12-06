@@ -180,8 +180,7 @@ if ! "$PODMAN" run --rm \
         "$BUILDER_IMAGE_ID" "$REPO_RECORD_PATH" >"$repo_record_file" 2>/dev/null; then
     die "builder image $BUILDER_IMAGE has no $REPO_RECORD_PATH; rebuild it once without --no-build-image"
 fi
-if ! IFS=$'\t' read -r REPO_SOURCE REPO_MIRROR REPO_VERSION_ID REPO_ARCH \
-        REPO_VAULT_ALLOWED < <(
+if ! IFS=$'\t' read -r REPO_SOURCE REPO_MIRROR < <(
     python3 -I - "$repo_record_file" <<'PY'
 import json
 import sys
@@ -204,13 +203,7 @@ if not isinstance(record["mirror"], str) or not record["mirror"].startswith("htt
     raise SystemExit("repository source record mirror is not HTTPS")
 if not isinstance(record["vault_fallback_allowed"], bool):
     raise SystemExit("repository source record vault flag is not boolean")
-print("\t".join([
-    record["source"],
-    record["mirror"],
-    str(record["version_id"]),
-    str(record["arch"]),
-    "true" if record["vault_fallback_allowed"] else "false",
-]))
+print("\t".join([record["source"], record["mirror"]]))
 PY
 ); then
     die "builder image $BUILDER_IMAGE has an invalid $REPO_RECORD_PATH; rebuild it once without --no-build-image"
@@ -227,11 +220,6 @@ echo "== building RPMs (srs6 $RELEASE_SRS6, srs7 $RELEASE_SRS7, jobs $JOBS, arch
     --env "SRS_BUILD_BASE_MATCHES_LOCK=$BASE_MATCHES_LOCK" \
     --env "SRS_BUILD_BUILDER_IMAGE_ID=$BUILDER_IMAGE_ID" \
     --env "SRS_BUILD_BUILDER_IMAGE_DIGEST=$BUILDER_IMAGE_DIGEST" \
-    --env "SRS_BUILD_REPO_SOURCE=$REPO_SOURCE" \
-    --env "SRS_BUILD_REPO_MIRROR=$REPO_MIRROR" \
-    --env "SRS_BUILD_REPO_VERSION_ID=$REPO_VERSION_ID" \
-    --env "SRS_BUILD_REPO_ARCH=$REPO_ARCH" \
-    --env "SRS_BUILD_REPO_VAULT_ALLOWED=$REPO_VAULT_ALLOWED" \
     --env "SRS_RELEASE_SRS6=$RELEASE_SRS6" \
     --env "SRS_RELEASE_SRS7=$RELEASE_SRS7" \
     --env "SRS_RELEASE_OVERRIDE=$RELEASE_OVERRIDE" \

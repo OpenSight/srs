@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.parse
 
 VERSION_PATTERN = re.compile(r"10\.[0-9]+")
 RECORD_FIELDS = (
@@ -75,8 +76,11 @@ def load_policy(path: Path) -> dict:
     repositories = almalinux.get("repositories")
     if not isinstance(repositories, dict) or not repositories:
         raise BaselineError("repository policy must declare managed repositories")
-    if "baseos" not in repositories:
-        raise BaselineError("repository policy must manage baseos")
+    for required in ("baseos", "appstream"):
+        if required not in repositories:
+            raise BaselineError(
+                f"repository policy must manage {required}"
+            )
     return policy
 
 
@@ -96,10 +100,30 @@ def read_record(path: Path) -> dict:
         raise BaselineError("repository source record is not for AlmaLinux")
     if record["source"] not in ("active", "vault"):
         raise BaselineError("repository source must be active or vault")
+    if not isinstance(record["vault_fallback_allowed"], bool):
+        raise BaselineError(
+            "repository source record vault_fallback_allowed is not a boolean"
+        )
+    mirror = record["mirror"]
+    if not isinstance(mirror, str):
+        raise BaselineError("repository source record mirror is not a URL")
+    endpoint = urllib.parse.urlsplit(mirror)
+    if (
+        endpoint.scheme != "https"
+        or not endpoint.netloc
+        or endpoint.username
+        or endpoint.password
+        or endpoint.query
+        or endpoint.fragment
+    ):
+        raise BaselineError(
+            "repository source record mirror must use HTTPS without "
+            "credentials, query or fragment"
+        )
     return record
 
 
-def enabled_sections(root: Path):
+def repository_sections(root: Path):
     directory = root / "etc/yum.repos.d"
     if not directory.is_dir():
         raise BaselineError(f"repository directory not found: {directory}")
@@ -110,39 +134,52 @@ def enabled_sections(root: Path):
         except configparser.Error as exc:
             raise BaselineError(f"cannot parse {path}: {exc}") from exc
         for section in config.sections():
-            if config[section].get("enabled", "1") == "1":
-                yield path.name, config[section]
+            yield path.name, section, config[section]
 
 
 def verify_repositories(root: Path, record: dict, arch: str, repositories: dict) -> None:
     version = record["version_id"]
     mirror = record["mirror"]
-    if not isinstance(mirror, str) or not mirror.startswith("https://"):
-        raise BaselineError("repository source record mirror must use HTTPS")
-    expected = {
-        f"{mirror}/{version}/{directory}/{arch}/os/"
-        for directory in repositories.values()
+    expected_by_key = {
+        key: f"{mirror}/{version}/{directory}/{arch}/os/"
+        for key, directory in repositories.items()
     }
-    required = {
-        f"{mirror}/{version}/{repositories['baseos']}/{arch}/os/",
-        f"{mirror}/{version}/{repositories['appstream']}/{arch}/os/",
-    }
+    expected = set(expected_by_key.values())
     seen = set()
-    for name, section in enabled_sections(root):
-        if section.get("mirrorlist") or section.get("metalink"):
+    for name, section, values in repository_sections(root):
+        managed = section in expected_by_key
+        enabled = values.get("enabled", "1") == "1"
+        if managed:
+            # Managed repositories are checked even when disabled: crb stays
+            # enabled=0, but the Containerfile later runs dnf --enablerepo=crb,
+            # so its fixed baseurl must already be correct.
+            if values.get("mirrorlist") or values.get("metalink"):
+                raise BaselineError(
+                    f"{name} keeps a floating mirrorlist/metalink in {section}"
+                )
+            baseurl = values.get("baseurl", "").strip()
+            if baseurl != expected_by_key[section]:
+                raise BaselineError(
+                    f"{name} {section} baseurl {baseurl} does not match "
+                    f"{expected_by_key[section]}"
+                )
+            seen.add(section)
+            continue
+        if not enabled:
+            continue
+        if values.get("mirrorlist") or values.get("metalink"):
             raise BaselineError(f"{name} keeps a floating mirrorlist/metalink")
-        baseurl = section.get("baseurl", "").strip()
+        baseurl = values.get("baseurl", "").strip()
         if not baseurl:
             raise BaselineError(f"{name} has an enabled section without baseurl")
         if baseurl not in expected:
             raise BaselineError(
                 f"{name} baseurl {baseurl} does not match {version} {arch}"
             )
-        seen.add(baseurl)
-    missing = required - seen
+    missing = set(repositories) - seen
     if missing:
         raise BaselineError(
-            "enabled repositories are missing: " + ", ".join(sorted(missing))
+            "managed repositories are missing: " + ", ".join(sorted(missing))
         )
 
 
