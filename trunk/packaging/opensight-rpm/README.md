@@ -17,7 +17,7 @@
 
 ## 输入契约
 
-`sources.lock.json` 是唯一的输入清单。`srs6` 沿用 LVR bootc 已锁定的来源；
+`sources.lock.json` 是唯一的源码输入清单，`repos.lock.json` 是独立的仓库策略输入。`srs6` 沿用 LVR bootc 已锁定的来源；
 `srs7` 的 ec592c7 归档由本仓库锁文件固定，并从 canonical codeload URL 获取，
 LVR 下游 `sources.lock.json` 的 pin 更新由其另行完成：
 
@@ -29,7 +29,7 @@ LVR 下游 `sources.lock.json` 的 pin 更新由其另行完成：
 每个来源还有一个独立的 `release` 对象，记录 OpenSight 源码修订、打包修订、
 UTC 发布日期和发行版（见下一节）。两个 major 的这些输入互不牵连。
 
-构建环境固定为 `build.image` 中的 AlmaLinux 10.2 `x86_64_v2` 镜像摘要，平台为 `linux/amd64/v2`。编译选项与当前 LVR 配方一致：
+构建环境当前锁定为 `build.image` 中的 AlmaLinux 10.2 `x86_64_v2` 镜像摘要，平台为 `linux/amd64/v2`。容器守卫本身只要求 AlmaLinux 10 的 `10.<minor>`，升级小版本时以锁文件和仓库记录为准。编译选项与当前 LVR 配方一致：
 
 ```text
 ./configure --generic-linux=on --sanitizer=off \
@@ -38,6 +38,37 @@ UTC 发布日期和发行版（见下一节）。两个 major 的这些输入互
 ```
 
 SRS 自身生成 `-g -O0`，因此 RPM 构建不额外注入 `-O2`。源包中的 3rdparty（ST、SRT、libsrtp、OpenSSL、FFmpeg、Opus）均已随归档提供；容器运行阶段使用 `--network=none`，不下载未锁定内容。
+
+### 仓库策略与 Vault 回退
+
+`repos.lock.json` 与 `configure-repos.py` 采用与
+`OpenSight/lvr#172`、`OpenSight/FFmpeg#6` 逐字段一致的冻结契约。builder 镜像在
+安装任何编译依赖之前执行仓库改写：
+
+- 主源固定为阿里云 `https://mirrors.aliyun.com/almalinux`，按底座
+  `VERSION_ID` 和 `x86_64_v2` 生成精确 `baseurl`，移除所有
+  `mirrorlist`/`metalink`，并启用 `gpgcheck=1`、`sslverify=1`、`countme=0`；
+- 主源 BaseOS 元数据返回 200 时使用主源；返回 404 时默认回退阿里云 Vault 并
+  打印醒目告警；其他状态码、TLS 错误、超时或连接失败直接失败，绝不回退；
+- `--no-vault`（或 `NO_VAULT=1`）禁止 404 回退，用于确凿验证目标小版本仍在
+  主源；
+- `--mirror` / `--vault-mirror`（或 `MIRROR` / `VAULT_MIRROR`）可覆盖镜像根，
+  但必须是纯 HTTPS、无凭据、无 query/fragment 的 URL；
+- `crb` 默认保持 `enabled=0`，与后续 `dnf --enablerepo=crb` 安装 `nasm` 的
+  现有流程一致；需要显式启用时可用 `--enable-crb`（SRS 容器本身不使用它）。
+
+改写结果写入固定路径 `/usr/lib/opensight/repo-source.json`，字段为
+`schema_version`、`distro`、`version_id`、`arch`、`source`、`mirror` 和
+`vault_fallback_allowed`，不含时间戳、主机名或 PID，因此相同输入下 Podman
+层缓存稳定。该文件是 builder 镜像的不可变仓库来源元信息；`--no-build-image`
+复用时脚本直接读取它，无需访问网络。改造前用浮动 `mirrorlist` 构建的旧镜像
+没有该文件，脚本会显式报错并提示重建一次 builder 镜像，不会以 `unknown`
+静默放行。
+
+`verify-repository-baseline.py` 取代了原先写死的 `10.2` 守卫：它校验
+`ID=almalinux`、`VERSION_ID` 符合 `10.<minor>`、glibc 为 `x86_64_v2`、
+仓库记录版本与 `VERSION_ID` 严格一致，且所有已启用仓库都是同一记录来源的
+精确 `x86_64_v2` 固定 `baseurl`，不存在浮动 `mirrorlist`/`metalink`。
 
 ## 发布版本与 OSS 路径
 
@@ -143,18 +174,43 @@ MIT AND BSD-2-Clause AND OpenSSL AND MPL-2.0 AND BSD-3-Clause AND LGPL-2.1-or-la
 脚本会：
 
 1. 在宿主机校验两个归档的 SHA-256 和大小；
-2. 用 `Containerfile` 从固定摘要构建 `opensight-srs-rpm-builder:el10.2`，镜像带有 `org.opensight.srs.base-image` 标签；
-3. 一次性把 builder 标签解析为不可变镜像 ID，从同一次读取取得标签，要求它与 `sources.lock.json` 的 `build.image` 一致；随后记录该 ID 并用同一个 ID 启动构建容器，避免标签在两次查询之间被替换；不一致时拒绝发布构建（实验可用 `--allow-unlocked-base`）；
-4. 在 `--network=none` 的 AlmaLinux 10.2 `x86_64_v2` 容器中运行 `rpmbuild -ba --target x86_64_v2`，并在容器内再次校验 os-release 和 glibc 架构；
-5. 在 `build-info.json` 中记录逐包 Release 输入、声明镜像、实际镜像标签、builder 镜像 ID/摘要、os-release 和 glibc 架构，并生成 `SHA256SUMS`。
+2. 用 `Containerfile` 从固定摘要构建 `opensight-srs-rpm-builder:el10.2`，在
+   安装编译依赖前执行仓库改写（默认阿里云精确小版本、主源 404 自动回退
+   Vault）、写入 `/usr/lib/opensight/repo-source.json` 并通过基线守卫；镜像
+   仍带有 `org.opensight.srs.base-image` 标签；
+3. 一次性把 builder 标签解析为不可变镜像 ID，从同一次读取取得标签，要求它与
+   `sources.lock.json` 的 `build.image` 一致；同时从该镜像读取仓库来源记录，
+   随后记录该 ID 并用同一个 ID 启动构建容器，避免标签在两次查询之间被替换；
+   不一致时拒绝发布构建（实验可用 `--allow-unlocked-base`）；
+4. 在 `--network=none` 的 AlmaLinux 10 `x86_64_v2` 容器中运行
+   `rpmbuild -ba --target x86_64_v2`，并在容器内再次校验 os-release、glibc
+   架构、仓库记录与所有已启用仓库的固定 `baseurl`；
+5. 在 `build-info.json` 中记录逐包 Release 输入、声明镜像、实际镜像标签、
+   builder 镜像 ID/摘要、os-release、glibc 架构和仓库来源（活跃主源或 Vault、
+   镜像根、版本、架构与是否允许回退），并生成 `SHA256SUMS`。
 
 构建默认从每个来源的 `release` 输入生成 Release，并在宿主机和容器内各校验一次；spec 的默认 Release 也必须与清单一致，否则发布构建失败。`--release <Release>` 只用于本地或生命周期测试（例如 `--release 3.2.20261203.el10`）；此时 `build-info.json` 记录 `release_override: true`，`release_inputs` 仍如实记录实际使用的逐包输入。
 
 `--base-image` 和 `--no-build-image` 只改变实际构建根，不会改变记录：`build-info.json` 会如实记录实际标签和不可变镜像 ID，并在 `build.runtime.base_image_matches_lock` 标出是否与锁定镜像一致。发布构建必须为 `true`；生命周期测试也会校验这一点。
 
+`--mirror`、`--vault-mirror` 和 `--no-vault`（也接受 `MIRROR`、`VAULT_MIRROR`、`NO_VAULT` 环境变量）只影响 builder 镜像的仓库配置与来源记录；与 `--no-build-image` 一起使用时脚本会告警并忽略它们。RPM 编译阶段仍固定 `--network=none`。`--no-build-image` 必须指向带有
+`/usr/lib/opensight/repo-source.json` 的新 builder 镜像，否则脚本报错并要求重建。
+
 输出目录不会被清空或删除任何文件。构建先在容器内暂存，然后只覆盖与本 release 对应的精确文件名（两个二进制 RPM、两个 SRPM、`SHA256SUMS`、`build-info.json`）。请为每次发布使用新的输出目录，避免旧 release 文件与新文件混在一起。
 
 > 若宿主机 podman 使用非默认存储配置，先设置 `CONTAINERS_STORAGE_CONF`。脚本本身不修改宿主机存储或镜像。
+
+## 离线自测
+
+```bash
+./selftest.sh
+```
+
+`test-configure-repos.py` 使用模拟根目录与本地回环 TLS 桩服务，覆盖主源 200、
+主源 404 回退 Vault 并告警、`--no-vault` 阻断且不改写 `.repo`、5xx/网络异常
+不回退、双 404、非法非 HTTPS/含凭据 URL、`--no-verify`、`.repo` 与
+`--record` 的逐字节确定性、宿主机根保护，以及基线校验器对版本漂移、
+`mirrorlist` 残留和架构不一致的拒绝。测试不需要网络、容器或源码归档。
 
 ## 生命周期测试
 

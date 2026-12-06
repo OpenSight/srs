@@ -149,6 +149,7 @@ check_build_info() {
     python3 -I - "$dir/build-info.json" "$HERE/sources.lock.json" "$override" <<'PY' \
         || die "$dir/build-info.json does not describe the expected inputs"
 import json
+import re
 import sys
 
 info = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -160,8 +161,16 @@ assert info["release_override"] is override
 assert runtime["base_image"] == info["build"]["image"]
 assert runtime["base_image_matches_lock"] is True
 assert runtime["os_release"]["ID"] == "almalinux"
-assert runtime["os_release"]["VERSION_ID"] == "10.2"
+baseline = re.fullmatch(r"AlmaLinux (10\.\d+) x86_64_v2", lock["build"]["baseline"])
+assert baseline is not None
+assert runtime["os_release"]["VERSION_ID"] == baseline.group(1)
 assert runtime["glibc_arch"] == "x86_64_v2"
+repository = runtime["repository_source"]
+assert repository["source"] in ("active", "vault")
+assert repository["mirror"].startswith("https://")
+assert repository["version_id"] == runtime["os_release"]["VERSION_ID"]
+assert repository["arch"] == runtime["glibc_arch"]
+assert isinstance(repository["vault_fallback_allowed"], bool)
 for artifact in info["artifacts"]:
     assert artifact["is_source"] == artifact["file"].endswith(".src.rpm")
     if not artifact["is_source"]:

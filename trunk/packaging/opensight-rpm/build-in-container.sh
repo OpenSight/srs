@@ -18,6 +18,11 @@ jobs=${1:?usage: build-in-container.sh <jobs>}
 : "${SRS_BUILD_LOCKED_IMAGE:?build-rpms.sh must pass SRS_BUILD_LOCKED_IMAGE}"
 : "${SRS_BUILD_BUILDER_IMAGE_ID:?build-rpms.sh must pass SRS_BUILD_BUILDER_IMAGE_ID}"
 : "${SRS_BUILD_BASE_MATCHES_LOCK:?build-rpms.sh must pass SRS_BUILD_BASE_MATCHES_LOCK}"
+: "${SRS_BUILD_REPO_SOURCE:?build-rpms.sh must pass SRS_BUILD_REPO_SOURCE}"
+: "${SRS_BUILD_REPO_MIRROR:?build-rpms.sh must pass SRS_BUILD_REPO_MIRROR}"
+: "${SRS_BUILD_REPO_VERSION_ID:?build-rpms.sh must pass SRS_BUILD_REPO_VERSION_ID}"
+: "${SRS_BUILD_REPO_ARCH:?build-rpms.sh must pass SRS_BUILD_REPO_ARCH}"
+: "${SRS_BUILD_REPO_VAULT_ALLOWED:?build-rpms.sh must pass SRS_BUILD_REPO_VAULT_ALLOWED}"
 : "${SRS_RELEASE_SRS6:?build-rpms.sh must pass SRS_RELEASE_SRS6}"
 : "${SRS_RELEASE_SRS7:?build-rpms.sh must pass SRS_RELEASE_SRS7}"
 : "${SRS_RELEASE_OVERRIDE:?build-rpms.sh must pass SRS_RELEASE_OVERRIDE}"
@@ -30,11 +35,24 @@ release7=$SRS_RELEASE_SRS7
 . /etc/os-release
 [[ ${ID:-} == almalinux ]] \
     || { echo "error: builder is not AlmaLinux (ID=${ID:-unset})" >&2; exit 1; }
-[[ ${VERSION_ID:-} == 10.2 ]] \
-    || { echo "error: builder is not AlmaLinux 10.2 (VERSION_ID=${VERSION_ID:-unset})" >&2; exit 1; }
+[[ ${VERSION_ID:-} =~ ^10\.[0-9]+$ ]] \
+    || { echo "error: builder is not AlmaLinux 10 (VERSION_ID=${VERSION_ID:-unset})" >&2; exit 1; }
 glibc_arch=$(rpm -q --qf '%{ARCH}' glibc)
 [[ $glibc_arch == x86_64_v2 ]] \
     || { echo "error: glibc arch is $glibc_arch, not x86_64_v2" >&2; exit 1; }
+[[ $SRS_BUILD_REPO_SOURCE == active || $SRS_BUILD_REPO_SOURCE == vault ]] \
+    || { echo "error: repository source is $SRS_BUILD_REPO_SOURCE, not active or vault" >&2; exit 1; }
+[[ $SRS_BUILD_REPO_VERSION_ID == "$VERSION_ID" ]] \
+    || { echo "error: repository record version $SRS_BUILD_REPO_VERSION_ID != build root $VERSION_ID" >&2; exit 1; }
+[[ $SRS_BUILD_REPO_ARCH == "$glibc_arch" ]] \
+    || { echo "error: repository record arch $SRS_BUILD_REPO_ARCH != glibc $glibc_arch" >&2; exit 1; }
+[[ $SRS_BUILD_REPO_VAULT_ALLOWED == true || $SRS_BUILD_REPO_VAULT_ALLOWED == false ]] \
+    || { echo "error: repository vault flag is $SRS_BUILD_REPO_VAULT_ALLOWED" >&2; exit 1; }
+python3 -I "$packaging/verify-repository-baseline.py" \
+    --root / \
+    --config "$packaging/repos.lock.json" \
+    --record /usr/lib/opensight/repo-source.json \
+    --glibc-arch "$glibc_arch"
 
 export SRS_BUILD_OS_ID=${ID}
 export SRS_BUILD_OS_VERSION_ID=${VERSION_ID}
@@ -218,6 +236,15 @@ runtime = {
         "VERSION_ID": os.environ["SRS_BUILD_OS_VERSION_ID"],
     },
     "glibc_arch": os.environ["SRS_BUILD_GLIBC_ARCH"],
+    "repository_source": {
+        "source": os.environ["SRS_BUILD_REPO_SOURCE"],
+        "mirror": os.environ["SRS_BUILD_REPO_MIRROR"],
+        "version_id": os.environ["SRS_BUILD_REPO_VERSION_ID"],
+        "arch": os.environ["SRS_BUILD_REPO_ARCH"],
+        "vault_fallback_allowed": (
+            os.environ["SRS_BUILD_REPO_VAULT_ALLOWED"] == "true"
+        ),
+    },
 }
 
 info = {
