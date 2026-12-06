@@ -21,6 +21,9 @@ RELEASE_OVERRIDE_VALUE=
 JOBS=${SRS_RPM_JOBS:-$(nproc 2>/dev/null || echo 2)}
 BUILD_IMAGE=1
 ALLOW_UNLOCKED_BASE=0
+MIRROR=${MIRROR:-}
+VAULT_MIRROR=${VAULT_MIRROR:-}
+NO_VAULT=${NO_VAULT:-0}
 
 usage() {
     sed -n '2,11p' "$HERE/build-rpms.sh" | sed 's/^# \{0,1\}//'
@@ -33,6 +36,10 @@ Options:
                       for example 2.2.20261130.el10 (default: sources.lock.json)
   --jobs N            Parallel build jobs (default: host CPU count)
   --base-image IMAGE  Override the pinned AlmaLinux base image
+  --mirror URL        Override the AlmaLinux primary mirror
+  --vault-mirror URL  Override the AlmaLinux Vault mirror
+  --no-vault          Fail instead of falling back to the Vault when the
+                      primary mirror has archived the base minor release
   --no-build-image    Reuse an existing builder image tag
   --allow-unlocked-base
                       Permit an experimental build whose recorded base does
@@ -53,6 +60,9 @@ while [[ $# -gt 0 ]]; do
         --release) RELEASE_OVERRIDE_VALUE=$2; shift 2 ;;
         --jobs) JOBS=$2; shift 2 ;;
         --base-image) BASE_IMAGE=$2; shift 2 ;;
+        --mirror) MIRROR=$2; shift 2 ;;
+        --vault-mirror) VAULT_MIRROR=$2; shift 2 ;;
+        --no-vault) NO_VAULT=1; shift ;;
         --no-build-image) BUILD_IMAGE=0; shift ;;
         --allow-unlocked-base) ALLOW_UNLOCKED_BASE=1; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -61,6 +71,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $JOBS =~ ^[1-9][0-9]*$ ]] || die "jobs must be a positive integer"
+[[ $NO_VAULT == 0 || $NO_VAULT == 1 ]] || die "NO_VAULT must be 0 or 1"
 [[ -n $SOURCE_DIR ]] || die "--source-dir is required"
 [[ -d $SOURCE_DIR ]] || die "source directory not found: $SOURCE_DIR"
 command -v "$PODMAN" >/dev/null || die "podman not found: $PODMAN"
@@ -103,15 +114,26 @@ SOURCE_DIR=$(cd "$SOURCE_DIR" && pwd)
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 
+if [[ $BUILD_IMAGE == 0 && ( -n $MIRROR || -n $VAULT_MIRROR || $NO_VAULT == 1 ) ]]; then
+    echo "warning: --mirror, --vault-mirror and --no-vault only apply when the builder image is built; the reused image's repository source record is authoritative" >&2
+fi
+
 echo "== verifying pinned source inputs on the host =="
 python3 "$HERE/verify-sources.py" \
     --lock "$HERE/sources.lock.json" --source-dir "$SOURCE_DIR"
 
 if [[ $BUILD_IMAGE == 1 ]]; then
     echo "== building builder image $BUILDER_IMAGE from $BASE_IMAGE =="
+    no_vault_arg=
+    if [[ $NO_VAULT == 1 ]]; then
+        no_vault_arg=1
+    fi
     "$PODMAN" build \
         --platform "$PLATFORM" \
         --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+        --build-arg "MIRROR=$MIRROR" \
+        --build-arg "VAULT_MIRROR=$VAULT_MIRROR" \
+        --build-arg "NO_VAULT=$no_vault_arg" \
         -t "$BUILDER_IMAGE" \
         -f "$HERE/Containerfile" \
         "$HERE"
@@ -142,6 +164,51 @@ if [[ $BASE_MATCHES_LOCK == false ]]; then
     echo "warning: building from unlocked base '$ACTUAL_BASE_IMAGE'" >&2
 fi
 echo "== build root: $ACTUAL_BASE_IMAGE (matches lock: $BASE_MATCHES_LOCK) =="
+
+# The builder image carries the deterministic repository source record at a
+# fixed path.  Read it from the immutable image without a network round trip;
+# a pre-change image built from the floating mirrorlist has no record and must
+# be rebuilt rather than silently reported as "unknown".
+REPO_RECORD_PATH=/usr/lib/opensight/repo-source.json
+repo_record_file=$(mktemp)
+trap 'rm -f "$repo_record_file"' EXIT
+if ! "$PODMAN" run --rm \
+        --platform "$PLATFORM" \
+        --network=none \
+        --security-opt label=disable \
+        --entrypoint /bin/cat \
+        "$BUILDER_IMAGE_ID" "$REPO_RECORD_PATH" >"$repo_record_file" 2>/dev/null; then
+    die "builder image $BUILDER_IMAGE has no $REPO_RECORD_PATH; rebuild it once without --no-build-image"
+fi
+if ! IFS=$'\t' read -r REPO_SOURCE REPO_MIRROR < <(
+    python3 -I - "$repo_record_file" <<'PY'
+import json
+import sys
+
+try:
+    record = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"invalid repository source record: {exc}")
+required = (
+    "distro", "version_id", "arch", "source", "mirror",
+    "vault_fallback_allowed",
+)
+if not isinstance(record, dict) or record.get("schema_version") != 1:
+    raise SystemExit("repository source record must be a version 1 object")
+if any(key not in record for key in required):
+    raise SystemExit("repository source record is incomplete")
+if record["distro"] != "almalinux" or record["source"] not in ("active", "vault"):
+    raise SystemExit("repository source record is not a usable AlmaLinux source")
+if not isinstance(record["mirror"], str) or not record["mirror"].startswith("https://"):
+    raise SystemExit("repository source record mirror is not HTTPS")
+if not isinstance(record["vault_fallback_allowed"], bool):
+    raise SystemExit("repository source record vault flag is not boolean")
+print("\t".join([record["source"], record["mirror"]]))
+PY
+); then
+    die "builder image $BUILDER_IMAGE has an invalid $REPO_RECORD_PATH; rebuild it once without --no-build-image"
+fi
+echo "== repository source: $REPO_SOURCE ($REPO_MIRROR) =="
 
 echo "== building RPMs (srs6 $RELEASE_SRS6, srs7 $RELEASE_SRS7, jobs $JOBS, arch $ARCH) =="
 "$PODMAN" run --rm \

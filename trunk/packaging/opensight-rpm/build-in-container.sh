@@ -30,11 +30,20 @@ release7=$SRS_RELEASE_SRS7
 . /etc/os-release
 [[ ${ID:-} == almalinux ]] \
     || { echo "error: builder is not AlmaLinux (ID=${ID:-unset})" >&2; exit 1; }
-[[ ${VERSION_ID:-} == 10.2 ]] \
-    || { echo "error: builder is not AlmaLinux 10.2 (VERSION_ID=${VERSION_ID:-unset})" >&2; exit 1; }
+[[ ${VERSION_ID:-} =~ ^10\.[0-9]+$ ]] \
+    || { echo "error: builder is not AlmaLinux 10 (VERSION_ID=${VERSION_ID:-unset})" >&2; exit 1; }
 glibc_arch=$(rpm -q --qf '%{ARCH}' glibc)
 [[ $glibc_arch == x86_64_v2 ]] \
     || { echo "error: glibc arch is $glibc_arch, not x86_64_v2" >&2; exit 1; }
+# The record baked into this builder image is the single source of truth for
+# the repository origin; the verifier checks it against os-release, glibc and
+# every managed repository, including the disabled crb that dnf later enables.
+repo_record=/usr/lib/opensight/repo-source.json
+python3 -I "$packaging/verify-repository-baseline.py" \
+    --root / \
+    --config "$packaging/repos.lock.json" \
+    --record "$repo_record" \
+    --glibc-arch "$glibc_arch"
 
 export SRS_BUILD_OS_ID=${ID}
 export SRS_BUILD_OS_VERSION_ID=${VERSION_ID}
@@ -121,7 +130,8 @@ find "$top/RPMS" "$top/SRPMS" -type f -name '*.rpm' -exec cp '{}' "$stage"/ \;
 ( cd "$stage" && sha256sum *.rpm > SHA256SUMS )
 
 python3 - "$packaging/sources.lock.json" "$stage" \
-    "$release6" "$release7" "$locked6" "$locked7" "$SRS_RELEASE_OVERRIDE" <<'PY'
+    "$release6" "$release7" "$locked6" "$locked7" "$SRS_RELEASE_OVERRIDE" \
+    "$repo_record" <<'PY'
 import hashlib
 import json
 import os
@@ -131,6 +141,7 @@ import sys
 
 lock_path, stage = sys.argv[1], pathlib.Path(sys.argv[2])
 release6, release7, locked6, locked7, override = sys.argv[3:8]
+repository_record_path = sys.argv[8]
 lock = json.loads(pathlib.Path(lock_path).read_text(encoding="utf-8"))
 sources = lock["sources"]
 key_by_package = {entry["package"]: key for key, entry in sources.items()}
@@ -207,6 +218,16 @@ for key, entry in sources.items():
         "matches_lock": actual == locked_release[key],
     }
 
+with open(repository_record_path, encoding="utf-8") as handle:
+    repository = json.load(handle)
+repository_source = {
+    "source": repository["source"],
+    "mirror": repository["mirror"],
+    "version_id": repository["version_id"],
+    "arch": repository["arch"],
+    "vault_fallback_allowed": repository["vault_fallback_allowed"],
+}
+
 runtime = {
     "base_image": os.environ["SRS_BUILD_BASE_IMAGE"],
     "locked_base_image": os.environ["SRS_BUILD_LOCKED_IMAGE"],
@@ -218,6 +239,7 @@ runtime = {
         "VERSION_ID": os.environ["SRS_BUILD_OS_VERSION_ID"],
     },
     "glibc_arch": os.environ["SRS_BUILD_GLIBC_ARCH"],
+    "repository_source": repository_source,
 }
 
 info = {

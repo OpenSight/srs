@@ -13,21 +13,33 @@ ARG BASE_IMAGE
 # it was built from.  The value is compared with sources.lock.json build.image.
 LABEL org.opensight.srs.base-image="${BASE_IMAGE}"
 
+# Repository policy inputs.  The rewriter pins the primary Aliyun mirror for the
+# exact base minor release, probes it before any package install, and falls back
+# to the Aliyun Vault only on HTTP 404.  The record it writes contains no
+# timestamps or host details, so identical inputs keep the image layer stable.
+COPY repos.lock.json /usr/lib/opensight/repos.lock.json
+COPY configure-repos.py /usr/lib/opensight/configure-repos.py
+COPY verify-repository-baseline.py /usr/lib/opensight/verify-repository-baseline.py
+
+ARG MIRROR=
+ARG VAULT_MIRROR=
+ARG NO_VAULT=
+
 # Build dependencies mirror the reviewed LVR SRS build stage.  nasm lives in
-# CRB, as it does in the appliance recipe.
-RUN dnf -y --setopt=install_weak_deps=False install \
+# CRB, as it does in the appliance recipe.  The baseline verifier replaces the
+# old hard-coded minor-release guard: AlmaLinux 10, a matching VERSION_ID and
+# x86_64_v2 repository baseurls for every enabled repository.
+RUN MIRROR="${MIRROR}" VAULT_MIRROR="${VAULT_MIRROR}" NO_VAULT="${NO_VAULT}" \
+      python3 /usr/lib/opensight/configure-repos.py \
+        --config /usr/lib/opensight/repos.lock.json \
+        --record /usr/lib/opensight/repo-source.json \
+    && python3 /usr/lib/opensight/verify-repository-baseline.py \
+        --config /usr/lib/opensight/repos.lock.json \
+    && dnf -y --setopt=install_weak_deps=False install \
       gcc gcc-c++ make cmake patch perl tar unzip diffutils findutils \
       automake pkgconf-pkg-config which python3 tcl openssl openssl-devel \
       rpm-build cpio \
     && dnf -y --enablerepo=crb --setopt=install_weak_deps=False install nasm \
     && dnf clean all
-
-# Compilation baseline guard: fail the image build if the base is not the
-# promised AlmaLinux 10.2 x86_64_v2 userspace.
-RUN . /etc/os-release \
-    && test "$ID" = almalinux \
-    && test "$VERSION_ID" = 10.2 \
-    && test "$(rpm -q --qf '%{ARCH}' glibc)" = x86_64_v2 \
-    && grep -Rqs x86_64_v2 /etc/yum.repos.d
 
 WORKDIR /work
